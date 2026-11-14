@@ -63,6 +63,7 @@ static void control_task(void *arg) {
         uint32_t now = app_now_ms();
         int b = gl_button_update(&btn, now, button_gpio_pressed());
         gl_lock();
+        gl_dev_button_level(&g_dev, now, btn.level); /* holds: 5 s opens ring pairing, 10 s forgets the ring */
         if (b >= 0) gl_dev_button_input(&g_dev, now, (uint8_t)b);
         if (now - last_slow >= 50) {
             last_slow = now;

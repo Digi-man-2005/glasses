@@ -175,17 +175,31 @@ inject ring event, simulate console mode) are answered `ERR_UNKNOWN_MSG` by real
 | 0x7F03 | `SIM_SET_VIDEO` | `detected u8, width u16, height u16, hz u16` |
 | 0x7F04 | `SIM_LEASE_EXPIRE` | — (force STANDALONE now) |
 
-## 9. BLE ring GATT (firmware)
+## 9. BLE (firmware)
 
-Custom service for the ring *and* a settings service for phones/ring apps; UUIDs are
-placeholders until allocated (`TODO(uuid)`).
+The glasses are the BLE **central** for the ring and the **peripheral** for a phone settings app.
 
-- **Settings service**: mode `u8`, dimming `u16`, brightness `u16`, video_format `u8`
-  (read/notify always; write only in STANDALONE). Writes obey the ownership rule: while
-  HOSTED they are rejected with an application ATT error (0x80) because the host owns
-  control; there is no write-forwarding in v1.
-- **Ring input**: the firmware accepts the ring in two ways — (a) HID-over-GATT reports
-  (maps keys/gestures through the flash table) or (b) a custom `ring_event` characteristic
-  carrying the `kind` byte of §6. Bonding is persisted; reconnect on power-up.
-- **Mapping table** in flash: `kind → action` where action ∈ {none, cycle_dimming,
-  toggle_video, brightness_up, brightness_down, sleep_wake}.
+- **Ring** (central): the custom ring service in `ring.md` (events, battery, version, config) with
+  bonding and a 60 s pairing window; or any bonded HID-over-GATT remote through a learned usage table.
+  Pairing: LE Secure Connections only (legacy pairing is compiled out), Just Works restricted by the
+  pairing window (hold the glasses button 5 s, API `ring_pairing`, or the phone control below). Result
+  notices: "Ring paired: <name>" / "Ring pairing failed: <reason>" / "Ring forgotten" go to the host
+  overlay (RING_STATUS event); in STANDALONE the picture dips (1 pulse = window open, 2 = success,
+  3 = failure, 1 long = forgotten). Forget: hold the glasses button 10 s, `glassesctl ring forget`, or the
+  phone control.
+- **Settings service** `F10D0101-3967-461D-8691-AF2A818251BC` (phone): mode `u8`, dimming `u16`,
+  brightness `u16`, video_format `u8` (read always; write only in STANDALONE, ATT error 0x80 while HOSTED);
+  ring_state (read: GET_RING body), ring_pair (write 1/0), ring_forget (write), ring_map (write
+  `kind,action`), hid_learn (write target or 255). Every write needs an encrypted link.
+- **Mapping table** in flash (A/B store, `gl_store.h`): ring kind -> action, action in {none,
+  cycle_dimming, toggle_video, brightness_up, brightness_down, sleep_wake}; plus the HID usage table
+  (up to 16 entries) and the bonded ring identity.
+
+Requests/events added for this (§3, §6): `RING_PAIRING 0x0010`, `RING_FORGET 0x0011`, `GET_RING 0x0012`,
+`SET_RING_MAPPING 0x0013`, `GET_RING_MAPPING 0x0014`, `RING_LEARN 0x0015`, `GET_HID_MAP 0x0016`,
+`CLEAR_HID_MAP 0x0017`, event `RING_STATUS 0x0107`; simulator-only `SIM_RING_PACKET 0x7F05`,
+`SIM_RING_PEER 0x7F06`, `SIM_HID_REPORT 0x7F07`. `RING_STATUS` / `GET_RING` body:
+`state u8, battery u8 (255 unknown), reason u8, window_s u8, name str` with states 0 none, 1 searching,
+2 connecting, 3 connected, 4 pairing open, 5 paired, 6 pair failed, 7 forgotten, 8 incompatible,
+9 HID learned, 10 HID learn failed; reasons 1 timeout, 2 auth failed, 3 window closed, 4 incompatible,
+5 bond lost, 6 table full. Byte-exact examples are in `vectors.json`.

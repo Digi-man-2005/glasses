@@ -4,10 +4,13 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_TINYUSB_CDC_ENABLED=y
 CONFIG_TINYUSB_CDC_COUNT=1
 CONFIG_TINYUSB_HID_COUNT=1
-# BLE: NimBLE peripheral with bonding persisted in NVS
+# BLE: NimBLE central (the ring) + peripheral (phone settings), bonds persisted in NVS
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+# ring link requires LE Secure Connections: no legacy pairing
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 # Watchdog: reset if the control task stalls
