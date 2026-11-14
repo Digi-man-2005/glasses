@@ -16,7 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-bytemuck = "1.25.2"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 fontdue = "0.9.5"
 glasses-proto.workspace = true
 glassesd = { path = "../core" }

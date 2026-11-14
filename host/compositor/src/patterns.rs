@@ -338,7 +338,9 @@ fn union(a: Rect, b: Rect) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 }
 }
 
-/// Draw the pacing pattern for `frame`. With `prev = Some(f)` only the parts that
+/// Draw the pacing pattern for `frame`. (Needs a real panel size, at least ~960x540: at tiny sizes
+/// the counter overlaps the bar band and incremental redraw cannot equal a full redraw.)
+/// With `prev = Some(f)` only the parts that
 /// changed since frame `f` are redrawn and the dirty rectangle is returned (so the GPU
 /// path can upload just that). With `None` the whole image is drawn.
 pub fn pacing_draw(img: &mut Image, frame: u64, prev: Option<u64>) -> Rect {

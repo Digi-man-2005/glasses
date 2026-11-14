@@ -5,3 +5,4 @@ pub mod geometry;
 pub mod patterns;
 pub mod optics;
 pub mod reference;
+pub mod gpu;
