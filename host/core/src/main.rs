@@ -94,6 +94,7 @@ async fn main() {
         },
     };
     let (daemon, mut comp_rx) = Daemon::new(cfg, Platform { display, audio: Arc::new(StubAudio), connector });
+    daemon.install_panic_restore();
     #[cfg(feature = "hardware")]
     if let Some((vid, pid)) = hid {
         // Orientation arrives over HID on hardware; restart the reader after unplug/replug.

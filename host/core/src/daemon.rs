@@ -733,6 +733,11 @@ impl Daemon {
         self.restore_display().await;
     }
 
+    /// Restore the display mode if this process panics (the guard covers abort and kill -9).
+    pub fn install_panic_restore(&self) {
+        self.0.display.install_panic_restore();
+    }
+
     /// Everything about display control for `get_displays`.
     pub fn display_report(&self) -> Value {
         json!({"manager": self.0.display.status(), "displays": self.0.display.inventory(), "last_change": self.0.state.lock().unwrap().display_last.clone()})
