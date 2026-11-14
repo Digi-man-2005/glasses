@@ -1,6 +1,6 @@
 # M6 design: burn-in for the monitors, thermal end to end, Linux, packaging
 
-Status: **proposal, waiting for approval before code.** Four parts, in this order, one branch (`m6`), one
+Status: **approved (answers in the PR) and implemented.** Deviations: burn-in WORK defaults are 10/30 min with a 75 % floor and a focus mode (your answers); Linux uses `ashpd` 0.14 + `pipewire` 0.10 behind `linux-capture`; DRM atomic / kiosk mode is future work; Windows installer is unsigned with a signing hook. Four parts, in this order, one branch (`m6`), one
 draft PR, small commits, a report at the end:
 
 1. thermal handling end to end (self-contained, fully testable with the simulator)
