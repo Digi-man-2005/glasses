@@ -30,6 +30,10 @@ impl FrameStats {
         self.target_ms = 1000.0 / hz.max(1.0);
     }
 
+    pub fn target_hz(&self) -> f32 {
+        1000.0 / self.target_ms
+    }
+
     pub fn record(&mut self, ms: f32) {
         if self.times.len() == self.window {
             self.times.pop_front();

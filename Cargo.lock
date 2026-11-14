@@ -669,7 +669,9 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "fontdue",
+ "futures-util",
  "glasses-proto",
+ "glasses-sim",
  "glassesd",
  "png",
  "pollster",
@@ -677,6 +679,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tracing",
  "tracing-subscriber",

@@ -6,3 +6,6 @@ pub mod patterns;
 pub mod optics;
 pub mod reference;
 pub mod gpu;
+pub mod keys;
+pub mod client;
+pub mod app;

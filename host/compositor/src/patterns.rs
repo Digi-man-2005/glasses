@@ -314,6 +314,41 @@ pub fn text_bands() -> Vec<(u32, i32)> {
         .collect()
 }
 
+// ───────────────────────── calibration view ─────────────────────────
+
+/// Both eyes' images for an active calibration session: the crosshair (selected eye
+/// highlighted in yellow) or, with the vertical axis selected, the dedicated vertical-alignment
+/// check; plus a status/help strip.
+pub fn calibration_images(view: &glassesd::daemon::CalibView, w: u32, h: u32) -> [Image; 2] {
+    let sel = match view.eye {
+        glassesd::calibration::Eye::Left => Eye::Left,
+        glassesd::calibration::Eye::Right => Eye::Right,
+    };
+    let mk = |eye: Eye| {
+        let mut img = if view.vertical_axis { vertical(w, h, eye) } else { crosshair(w, h, eye, Some(sel)) };
+        let o = &view.offsets;
+        let l1 = format!("CALIBRATION  moving: {:?} eye  axis: {}", view.eye, if view.vertical_axis { "Y (vertical check)" } else { "X/Y (crosshair)" });
+        let l2 = format!("left ({:+},{:+})  right ({:+},{:+})  vertical error: {} px {}", o.left_x, o.left_y, o.right_x, o.right_y, view.vertical_error_px, if view.vertical_ok { "OK" } else { "TOO LARGE" });
+        let l3 = "arrows nudge (shift x10)  Tab: other eye  V: vertical check  Enter: save  Esc: cancel";
+        let status = if view.vertical_ok { [120, 255, 120] } else { [255, 120, 120] };
+        let y0 = h as i32 - 90;
+        img.fill_rect(Rect { x: 0, y: y0 - 8, w, h: 98 }, BLACK);
+        draw_text(&mut img, (w as i32 - text_width(16.0, &l1)) / 2, y0, 16.0, &l1, WHITE);
+        draw_text(&mut img, (w as i32 - text_width(16.0, &l2)) / 2, y0 + 26, 16.0, &l2, status);
+        draw_text(&mut img, (w as i32 - text_width(14.0, l3)) / 2, y0 + 56, 14.0, l3, [170, 170, 170]);
+        img
+    };
+    [mk(Eye::Left), mk(Eye::Right)]
+}
+
+/// Shown in preview when the compositor is out of the video path (GAME passthrough / OFF).
+pub fn stepped_out_notice(w: u32, h: u32, why: &str) -> Image {
+    let mut img = Image::black(w, h);
+    let msg = format!("compositor is out of the video path ({why})");
+    draw_text(&mut img, (w as i32 - text_width(16.0, &msg)) / 2, h as i32 / 2, 16.0, &msg, [140, 140, 140]);
+    img
+}
+
 // ───────────────────────── pacing ─────────────────────────
 
 pub const BAR_W: i32 = 24;
@@ -575,5 +610,43 @@ mod tests {
         }
         assert_eq!(bar_rect(1920, 1080, 1).x - bar_rect(1920, 1080, 0).x, BAR_SPEED);
     }
-}
 
+    fn view(vertical: bool, eye: glassesd::calibration::Eye) -> glassesd::daemon::CalibView {
+        glassesd::daemon::CalibView { offsets: glasses_proto::EyeOffsets { left_x: 3, left_y: -2, right_x: 1, right_y: 4 }, eye, vertical_axis: vertical, vertical_ok: false, vertical_error_px: -6 }
+    }
+
+    #[test]
+    fn calibration_view_highlights_the_moving_eye_and_switches_to_the_vertical_check() {
+        let left = calibration_images(&view(false, glassesd::calibration::Eye::Left), W, H);
+        // yellow centre lines only in the selected eye
+        assert_eq!(left[0].get(W / 2, 100), YELLOW);
+        assert_eq!(left[1].get(W / 2, 100), WHITE);
+        let right = calibration_images(&view(false, glassesd::calibration::Eye::Right), W, H);
+        assert_eq!(right[1].get(W / 2, 100), YELLOW);
+        // vertical axis shows the dedicated vertical check (thin line rows), not the grid
+        let vert = calibration_images(&view(true, glassesd::calibration::Eye::Left), W, H);
+        assert_eq!(vert[0].get(W / 2 + 40, H / 2), WHITE);
+        assert_eq!(vert[0].get(W / 2 + 40, H / 2 + 20), BLACK, "no grid in the vertical check");
+        assert!(left[0] != vert[0]);
+    }
+
+    #[test]
+    fn calibration_hud_changes_with_the_offsets_and_error_state() {
+        let mut a = view(false, glassesd::calibration::Eye::Left);
+        let img1 = calibration_images(&a, W, H);
+        a.offsets.left_x = 4;
+        let img2 = calibration_images(&a, W, H);
+        assert!(img1[0] != img2[0], "HUD text must reflect the new offset");
+        a.vertical_ok = true;
+        a.vertical_error_px = 0;
+        let img3 = calibration_images(&a, W, H);
+        assert!(img2[0] != img3[0]);
+    }
+
+    #[test]
+    fn stepped_out_notice_is_mostly_black() {
+        let img = stepped_out_notice(W, H, "GAME passthrough");
+        let lit = img.rgba.chunks_exact(4).filter(|p| p[0] > 0).count();
+        assert!(lit > 0 && lit < (W * H / 50) as usize);
+    }
+}

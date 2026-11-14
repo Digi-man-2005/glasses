@@ -73,6 +73,16 @@ pub fn eye_viewport(layout: Layout, eye: EyeSize, which: Eye, offsets: &EyeOffse
     r
 }
 
+/// Largest rectangle with the source's aspect ratio that fits in `dst`, centred (letterbox).
+pub fn fit_rect(src: (u32, u32), dst: (u32, u32)) -> Rect {
+    if src == dst || src.0 == 0 || src.1 == 0 || dst.0 == 0 || dst.1 == 0 {
+        return Rect { x: 0, y: 0, w: dst.0, h: dst.1 };
+    }
+    let scale = (dst.0 as f64 / src.0 as f64).min(dst.1 as f64 / src.1 as f64);
+    let (w, h) = (((src.0 as f64 * scale).round() as u32).max(1).min(dst.0), ((src.1 as f64 * scale).round() as u32).max(1).min(dst.1));
+    Rect { x: ((dst.0 - w) / 2) as i32, y: ((dst.1 - h) / 2) as i32, w, h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +134,20 @@ mod tests {
         let a = Rect { x: 0, y: 0, w: 10, h: 10 };
         assert!(a.intersect(&Rect { x: 10, y: 0, w: 5, h: 5 }).is_none());
         assert_eq!(a.intersect(&Rect { x: -5, y: -5, w: 10, h: 10 }), Some(Rect { x: 0, y: 0, w: 5, h: 5 }));
+    }
+
+    #[test]
+    fn fit_rect_letterboxes_and_centres() {
+        assert_eq!(fit_rect((3840, 1080), (3840, 1080)), Rect { x: 0, y: 0, w: 3840, h: 1080 });
+        // wider than the source aspect: pillarbox
+        assert_eq!(fit_rect((200, 100), (500, 100)), Rect { x: 150, y: 0, w: 200, h: 100 });
+        // taller than the source aspect: letterbox
+        assert_eq!(fit_rect((200, 100), (200, 300)), Rect { x: 0, y: 100, w: 200, h: 100 });
+        // scaled down by half
+        assert_eq!(fit_rect((3840, 1080), (1920, 540)), Rect { x: 0, y: 0, w: 1920, h: 540 });
+        // degenerate inputs do not panic
+        assert_eq!(fit_rect((0, 0), (10, 10)).w, 10);
+        let r = fit_rect((3840, 1080), (1, 1));
+        assert!(r.w >= 1 && r.h >= 1);
     }
 }
