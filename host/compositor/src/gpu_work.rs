@@ -47,6 +47,13 @@ struct AnchorU {
     pad: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DimU {
+    size: [f32; 2],
+    grid: [f32; 2],
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorDraw {
     /// Which uploaded source slot feeds this monitor.
@@ -66,6 +73,10 @@ pub struct OverlayDraw {
 #[derive(Debug, Clone, Default)]
 pub struct WorkPlan {
     pub monitors: Vec<MonitorDraw>,
+    /// Static-region dim map per monitor (index like `monitors`, GX x GY, row major); None = untouched.
+    pub dimmaps: Vec<Option<Vec<f32>>>,
+    /// Brightness of the monitors as a whole (idle dimming); None = 1.
+    pub dim: Option<f32>,
     /// 3DoF anchor: draw the first monitor reprojected by this orientation instead of at its
     /// fixed rectangle. The overlay stays head-locked on top.
     pub anchor: Option<crate::anchor::AnchorParams>,
@@ -109,6 +120,10 @@ pub struct WorkRenderer {
     blit: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
     anchor: wgpu::RenderPipeline,
+    dimpipe: wgpu::RenderPipeline,
+    bgl2: wgpu::BindGroupLayout,
+    dimmed: [Option<Tex>; MAX_SLOTS],
+    dmaps: [Option<Tex>; MAX_SLOTS],
     bgl: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     cursor: std::cell::Cell<u64>,
@@ -152,8 +167,29 @@ impl WorkRenderer {
         let overlay = mk("overlay", &bs, "vs", "fs_overlay", Some(over));
         let an = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("anchor"), source: wgpu::ShaderSource::Wgsl(include_str!("anchor.wgsl").into()) });
         let anchor = mk("anchor", &an, "vs", "fs", None);
+        let bgl2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dim bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            ],
+        });
+        let pl2 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("dim pl"), bind_group_layouts: &[Some(&bgl2)], immediate_size: 0 });
+        let dm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("dimmap"), source: wgpu::ShaderSource::Wgsl(include_str!("dimmap.wgsl").into()) });
+        let dimpipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dimmap"),
+            layout: Some(&pl2),
+            vertex: wgpu::VertexState { module: &dm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &dm, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: EYE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("work uniforms"), size: UNIFORM_SLOT * UNIFORM_SLOTS, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        WorkRenderer { device, queue, eye, resample, blit, overlay, anchor, bgl, uniforms, cursor: std::cell::Cell::new(0), sources: Default::default(), scaled: Default::default(), tmp: Default::default(), overlay_tex: None }
+        WorkRenderer { device, queue, eye, resample, blit, overlay, anchor, dimpipe, bgl2, dimmed: Default::default(), dmaps: Default::default(), bgl, uniforms, cursor: std::cell::Cell::new(0), sources: Default::default(), scaled: Default::default(), tmp: Default::default(), overlay_tex: None }
     }
 
     pub fn source_size(&self, slot: usize) -> Option<(u32, u32)> {
@@ -237,7 +273,8 @@ impl WorkRenderer {
         self.cursor.set(0);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("work") });
         // 1. each monitor's pixels at their exact destination size
-        for m in &plan.monitors {
+        let mut used_dimmed = vec![false; plan.monitors.len()];
+        for (mi, m) in plan.monitors.iter().enumerate() {
             let Some(src_view) = self.sources.get(m.slot).and_then(|s| s.as_ref()).map(|t| t.tex.create_view(&Default::default())) else { continue };
             let p = m.placement;
             let (dw, dh) = (p.dest.w, p.dest.h);
@@ -282,6 +319,41 @@ impl WorkRenderer {
                     pass.draw(0..3, 0..1);
                 }
             }
+            // static-region dimming: scaled -> dimmed through the coarse map
+            if let Some(Some(map)) = plan.dimmaps.get(mi) {
+                if map.len() == crate::screen_burnin::BLOCKS {
+                    let (gx, gy) = (crate::screen_burnin::GX as u32, crate::screen_burnin::GY as u32);
+                    if self.dmaps[m.slot].is_none() {
+                        self.dmaps[m.slot] = Some(make_tex(&self.device, gx, gy, wgpu::TextureFormat::R32Float, false, "dim map"));
+                    }
+                    let dm = self.dmaps[m.slot].as_ref().unwrap();
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &dm.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        bytemuck::cast_slice(map),
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(gx * 4), rows_per_image: Some(gy) },
+                        wgpu::Extent3d { width: gx, height: gy, depth_or_array_layers: 1 },
+                    );
+                    if self.dimmed[m.slot].as_ref().map(|t| (t.w, t.h)) != Some((dw, dh)) {
+                        self.dimmed[m.slot] = Some(make_tex(&self.device, dw, dh, EYE_FORMAT, true, "dimmed monitor"));
+                    }
+                    let off = self.alloc(&DimU { size: [dw as f32, dh as f32], grid: [gx as f32, gy as f32] });
+                    let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("dim bind"),
+                        layout: &self.bgl2,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.uniforms, offset: 0, size: std::num::NonZeroU64::new(128) }) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.scaled[m.slot].as_ref().unwrap().view) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dm.view) },
+                        ],
+                    });
+                    let target = &self.dimmed[m.slot].as_ref().unwrap().view;
+                    let mut pass = Self::pass(&mut enc, target, true);
+                    pass.set_pipeline(&self.dimpipe);
+                    pass.set_bind_group(0, &bind, &[off]);
+                    pass.draw(0..3, 0..1);
+                    used_dimmed[mi] = true;
+                }
+            }
         }
         // 2. both eyes: black, monitors at their rectangles, then the overlay on top
         let es = self.eye;
@@ -290,15 +362,17 @@ impl WorkRenderer {
             let mut jobs: Vec<(u32, wgpu::BindGroup, Job)> = Vec::new();
             for (mi, m) in plan.monitors.iter().enumerate() {
                 let Some(sc) = self.scaled[m.slot].as_ref().filter(|_| self.sources[m.slot].is_some()) else { continue };
+                let sc = if used_dimmed[mi] { self.dimmed[m.slot].as_ref().unwrap_or(sc) } else { sc };
+                let gdim = plan.dim.unwrap_or(1.0);
                 if let (0, Some(a)) = (mi, &plan.anchor) {
                     let rows = |r: [f32; 3]| [r[0], r[1], r[2], 0.0];
-                    let u = AnchorU { r0: rows(a.rot[0]), r1: rows(a.rot[1]), r2: rows(a.rot[2]), centre_f: [a.centre[0], a.centre[1], a.focal_px, 0.0], plane: [a.plane_centre[0], a.plane_centre[1], a.tex[0] as f32, a.tex[1] as f32], dst: [es.w as f32, es.h as f32], dim: 1.0, pad: 0.0 };
+                    let u = AnchorU { r0: rows(a.rot[0]), r1: rows(a.rot[1]), r2: rows(a.rot[2]), centre_f: [a.centre[0], a.centre[1], a.focal_px, 0.0], plane: [a.plane_centre[0], a.plane_centre[1], a.tex[0] as f32, a.tex[1] as f32], dst: [es.w as f32, es.h as f32], dim: gdim, pad: 0.0 };
                     let off = self.alloc(&u);
                     jobs.push((off, self.bind(&sc.view), Job::Anchor));
                     continue;
                 }
                 let d = m.placement.dest;
-                let u = BlitU { rect: [d.x as f32, d.y as f32, d.w as f32, d.h as f32], dst: [es.w as f32, es.h as f32], src_off: [0, 0], shift: [0, 0], dim: 1.0, pad: 0.0 };
+                let u = BlitU { rect: [d.x as f32, d.y as f32, d.w as f32, d.h as f32], dst: [es.w as f32, es.h as f32], src_off: [0, 0], shift: [0, 0], dim: gdim, pad: 0.0 };
                 let off = self.alloc(&u);
                 jobs.push((off, self.bind(&sc.view), Job::Blit));
             }

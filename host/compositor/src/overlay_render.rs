@@ -42,6 +42,8 @@ pub struct Scene<'a> {
     pub notice: Option<&'a Notice>,
     /// Thin outline around the focused virtual monitor (only with more than one monitor).
     pub outline: Option<Rect>,
+    /// Burn-in dimming is active somewhere: a small, quiet marker in the top-right corner.
+    pub dim_indicator: bool,
 }
 
 pub fn card_width(w: u32) -> i32 {
@@ -142,6 +144,22 @@ pub fn render(scene: &Scene, w: u32, h: u32) -> Layer {
         layer.fill_rect(Rect { x: r.x + r.w as i32 - 2, y: r.y, w: 2, h: r.h }, [90, 140, 220], 170);
     }
 
+    // burn-in marker (top-right, deliberately quiet): a half-filled disc while any dimming is active
+    if scene.dim_indicator {
+        let (cx, cy, rad) = (w as i32 - MARGIN - 8, MARGIN + 2, 6i32);
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= rad * rad {
+                    let ring = d2 >= (rad - 1) * (rad - 1);
+                    if ring || dx < 0 {
+                        layer.over(cx + dx, cy + dy, [170, 175, 190], 110);
+                    }
+                }
+            }
+        }
+    }
+
     // capture indicator (top-left): always visible while anything is being captured
     if !scene.capturing.is_empty() {
         let label = format!("CAPTURING  {}", scene.capturing.join("  "));
@@ -227,7 +245,7 @@ mod tests {
     }
 
     fn scene<'a>(cards: &'a [Card], toasts: &'a [Toast], capturing: &'a [String]) -> Scene<'a> {
-        Scene { cards, focus: None, toasts, capturing, notice: None, outline: None }
+        Scene { cards, focus: None, toasts, capturing, notice: None, outline: None, dim_indicator: false }
     }
 
     fn lit_in(l: &Layer, r: Rect) -> usize {

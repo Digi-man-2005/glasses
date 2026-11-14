@@ -33,6 +33,8 @@ pub enum Action {
     Recentre,
     /// Next WORK layout preset (single -> two -> three).
     NextLayout,
+    /// Pause/resume idle dim and blank (burn-in protection); the pixel orbit keeps running.
+    ToggleFocusMode,
 }
 
 /// Sources of input events. Implementations push into the daemon's channel.

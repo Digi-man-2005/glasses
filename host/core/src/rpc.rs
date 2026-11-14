@@ -107,6 +107,11 @@ struct InjectP {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FocusModeP {
+    enabled: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RingPairingP {
     open: bool,
 }
@@ -182,6 +187,10 @@ struct FinishP {
 
 pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, RpcError> {
     let params = if params.is_null() { json!({}) } else { params };
+    // a call that is not a pure read or an internal report shows a person is there
+    if !(method.starts_with("get_") || method.starts_with("report_") || method.starts_with("subscribe_")) {
+        d.note_activity();
+    }
     match method {
         "get_status" => Ok(d.status().await),
         "set_mode" => {
@@ -268,6 +277,16 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         "set_anchor" => {
             let note = d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
             Ok(json!({"notice": note}))
+        }
+        "set_focus_mode" => {
+            let on = p::<FocusModeP>(params)?.enabled;
+            Ok(json!({"focus_mode": d.set_focus_mode(on)}))
+        }
+        "toggle_focus_mode" => Ok(json!({"focus_mode": d.toggle_focus_mode()})),
+        "get_burn_in" => Ok(d.burn_in_report()),
+        "report_burn_in" => {
+            d.report_burn_in(params);
+            Ok(json!({}))
         }
         "get_thermal" => Ok(d.thermal_report()),
         "get_ring" => Ok(ring_json(&d.get_ring().await?)),

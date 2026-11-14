@@ -71,6 +71,12 @@ pub enum CompositorCmd {
     #[serde(skip)]
     Orientation(Quat),
     Recentre,
+    /// Input or API activity happened (resets the idle policy). Rate-limited by the daemon.
+    Activity,
+    /// Burn-in protection settings for the monitors (per mode).
+    BurnIn(crate::burnin_cfg::BurnInCfg),
+    /// Focus mode: pause idle dim/blank (the orbit keeps running).
+    FocusMode { on: bool },
     FocusMonitor { index: i32 },
     /// Calibration view on/off.
     Calibration { view: Option<CalibView> },
@@ -111,6 +117,10 @@ pub struct CompState {
     pub fov_h_deg: f32,
     pub fov_source: String,
     pub overlay: OverlaySnapshot,
+    #[serde(default)]
+    pub burn_in: crate::burnin_cfg::BurnInCfg,
+    #[serde(default)]
+    pub focus_mode: bool,
 }
 
 impl CompState {
@@ -127,6 +137,8 @@ impl CompState {
             fov_h_deg: crate::fov::PRODUCTION_H_DEG,
             fov_source: "preset production (derived target, not measured)".into(),
             overlay: OverlaySnapshot { cards: vec![], toasts: vec![], focus: None },
+            burn_in: Default::default(),
+            focus_mode: false,
         }
     }
 
@@ -150,7 +162,9 @@ impl CompState {
             CompositorCmd::OutputSbs { sbs } => self.output_sbs = *sbs,
             CompositorCmd::Pattern { pattern } => self.pattern = *pattern,
             CompositorCmd::Calibration { view } => self.calibration = view.clone(),
-            CompositorCmd::Orientation(_) | CompositorCmd::Recentre => {}
+            CompositorCmd::BurnIn(c) => self.burn_in = c.clone(),
+            CompositorCmd::FocusMode { on } => self.focus_mode = *on,
+            CompositorCmd::Orientation(_) | CompositorCmd::Recentre | CompositorCmd::Activity => {}
         }
     }
 }
@@ -262,6 +276,8 @@ pub struct Inner {
     capture_report: Mutex<Option<(Instant, Value)>>,
     orient: broadcast::Sender<OrientMsg>,
     anchor_report: Mutex<Option<(Instant, Value)>>,
+    burn_report: Mutex<Option<(Instant, Value)>>,
+    last_activity_ms: AtomicU64,
     thermal: Mutex<crate::thermal::ThermalPolicy>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
@@ -326,11 +342,17 @@ impl Daemon {
             connector: platform.connector,
             last_overlay_latency_us: AtomicU64::new(0),
             input_tx,
-            comp_state: Mutex::new(CompState::new()),
+            comp_state: Mutex::new({
+                let mut s = CompState::new();
+                s.burn_in = cfg.burn_in.clone();
+                s
+            }),
             layout_store: LayoutStore::new(cfg.dir().join("work_layout.json")),
             capture_report: Mutex::new(None),
             orient: broadcast::channel(64).0,
             anchor_report: Mutex::new(None),
+            burn_report: Mutex::new(None),
+            last_activity_ms: AtomicU64::new(0),
             thermal: Mutex::new(crate::thermal::ThermalPolicy::new(cfg.thermal.clone())),
             frame_stats: Mutex::new(None),
             cfg,
@@ -377,6 +399,52 @@ impl Daemon {
     async fn send_offsets(&self, offsets: EyeOffsets) {
         let software = self.software_offsets().await;
         self.comp(CompositorCmd::Offsets { offsets, software });
+    }
+
+    /// Something happened that proves a person is there (input event, API call). Tells the compositor at most once a second.
+    pub fn note_activity(&self) {
+        let now = self.now_ms();
+        let last = self.0.last_activity_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 1000 || last == 0 {
+            self.0.last_activity_ms.store(now.max(1), Ordering::Relaxed);
+            let _ = self.0.comp.send(CompositorCmd::Activity); // transient: not part of the snapshot
+            if let Ok(v) = serde_json::to_value(&CompositorCmd::Activity) {
+                self.emit("compositor", v);
+            }
+        }
+    }
+
+    /// Focus mode on/off (pauses idle dim/blank; the orbit keeps running).
+    pub fn set_focus_mode(&self, on: bool) -> bool {
+        self.comp(CompositorCmd::FocusMode { on });
+        self.emit("focus_mode", json!({"enabled": on}));
+        let now = self.now_ms();
+        self.0.overlay.lock().unwrap().notify(if on { "Focus mode on: idle dimming paused".to_string() } else { "Focus mode off".to_string() }, 4000, now);
+        self.push_overlay();
+        on
+    }
+
+    pub fn focus_mode(&self) -> bool {
+        self.0.comp_state.lock().unwrap().focus_mode
+    }
+
+    pub fn toggle_focus_mode(&self) -> bool {
+        self.set_focus_mode(!self.focus_mode())
+    }
+
+    /// The compositor's burn-in measurements (orbit, idle state, static dimming).
+    pub fn report_burn_in(&self, v: Value) {
+        *self.0.burn_report.lock().unwrap() = Some((Instant::now(), v));
+    }
+
+    pub fn burn_in_report(&self) -> Value {
+        let cfg = self.0.comp_state.lock().unwrap().burn_in.clone();
+        let live = self.0.burn_report.lock().unwrap().as_ref().map(|(at, v)| {
+            let mut v = v.clone();
+            v["age_ms"] = json!(at.elapsed().as_millis() as u64);
+            v
+        });
+        json!({"focus_mode": self.focus_mode(), "config": cfg, "compositor": live})
     }
 
     pub fn compositor_state(&self) -> Value {
@@ -1326,6 +1394,7 @@ impl Daemon {
     }
 
     async fn handle_input(&self, ev: InputEvent) {
+        self.note_activity();
         let now = self.now_ms();
         if !self.0.router.lock().unwrap().accept(&ev, now) {
             debug!(?ev, "duplicate input dropped");
@@ -1393,6 +1462,9 @@ impl Daemon {
             }
             Action::SummonAssistant => self.emit("assistant_summoned", json!({})),
             Action::Recentre => self.recentre().await?,
+            Action::ToggleFocusMode => {
+                self.toggle_focus_mode();
+            }
         }
         Ok(())
     }
@@ -1574,6 +1646,7 @@ impl Daemon {
                 "mismatch": video::check(st.video_setting, st.video.0).map(|m| json!({"setting": m.setting, "detected": m.detected, "message": m.message(), "warned": st.mismatch_warned}))},
             "refresh_hz": st.refresh_hz,
             "thermal": self.thermal_report(),
+            "burn_in": self.burn_in_report(),
             "display_warning": st.display_warning,
             "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
             "ring": st.ring.as_ref().map(|r| json!({"state": r.state, "name": r.name, "battery": r.battery, "window_s": r.window_s})),

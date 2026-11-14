@@ -72,6 +72,9 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["scale", mode @ ("fit" | "1:1")] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }})),
         ["scale", mode @ ("fit" | "1:1"), m] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }, "monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
         ["pan", m, dx, dy] => ("pan_monitor".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "dx": dx.parse::<i32>().map_err(|_| "dx must be an integer")?, "dy": dy.parse::<i32>().map_err(|_| "dy must be an integer")?})),
+        ["focus", s @ ("on" | "off")] => ("set_focus_mode".into(), json!({"enabled": *s == "on"})),
+        ["focus", "toggle"] => ("toggle_focus_mode".into(), json!({})),
+        ["burn-in"] => ("get_burn_in".into(), json!({})),
         ["thermal"] => ("get_thermal".into(), json!({})),
         ["ring"] => ("get_ring".into(), json!({})),
         ["ring", "pair"] => ("ring_pairing".into(), json!({"open": true})),
@@ -122,7 +125,7 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["raw", m] => (m.to_string(), json!({})),
         ["raw", m, p] => (m.to_string(), serde_json::from_str(p).map_err(|e| format!("bad json: {e}"))?),
         ["watch"] => return Ok(None),
-        _ => return Err("usage: glassesctl status|display|thermal|ring|mode|dim|brightness|video|card|notify|clear|recentre|anchor|calibrate|raw|watch (see source header)".into()),
+        _ => return Err("usage: glassesctl status|display|thermal|focus|burn-in|ring|mode|dim|brightness|video|card|notify|clear|recentre|anchor|calibrate|raw|watch (see source header)".into()),
     }))
 }
 

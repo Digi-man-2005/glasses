@@ -61,7 +61,7 @@ jobs:
         run: cargo test --workspace --no-fail-fast
       - name: GPU adapter report (offscreen tests run, or skip, on this runner)
         shell: bash
-        run: cargo test -p glasses-compositor --test gpu --test gpu_work --test gpu_anchor -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sed -E 's/^test [a-z_0-9]+ \.\.\. //' | sort | uniq -c
+        run: cargo test -p glasses-compositor --test gpu --test gpu_work --test gpu_anchor --test gpu_burnin -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sed -E 's/^test [a-z_0-9]+ \.\.\. //' | sort | uniq -c
       - name: Build simulator-only daemon
         run: cargo build -p glassesd --no-default-features
       - name: Shared vectors are current
