@@ -31,6 +31,8 @@ pub enum Action {
     Previous,
     SummonAssistant,
     Recentre,
+    /// Next WORK layout preset (single -> two -> three).
+    NextLayout,
 }
 
 /// Sources of input events. Implementations push into the daemon's channel.

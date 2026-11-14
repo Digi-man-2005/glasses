@@ -9,7 +9,9 @@ use crate::imu::{ImuPipeline, Quat};
 use crate::input::{Action, InputEvent, InputRouter, Mapping, Source};
 use crate::mode::{ModeError, ModeManager, RendererPath, Step};
 use crate::video::{self, Mismatch};
-use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast, WorkLayout};
+use crate::fov::Fov;
+use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast};
+use crate::worklayout::{LayoutStore, Preset, ScaleMode, SourceSpec, WorkLayout};
 use glasses_proto::calib::SyncAction;
 use glasses_proto::*;
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,8 @@ pub enum CompositorCmd {
     OutputSbs { sbs: bool },
     /// Test pattern on/off.
     Pattern { pattern: Option<Pattern> },
+    /// Panel field of view (derived target until measured values exist).
+    Fov { h_deg: f32, source: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +107,9 @@ pub struct CompState {
     pub pattern: Option<Pattern>,
     pub calibration: Option<CalibView>,
     pub layout: WorkLayout,
+    pub focus: usize,
+    pub fov_h_deg: f32,
+    pub fov_source: String,
     pub overlay: OverlaySnapshot,
 }
 
@@ -115,7 +122,10 @@ impl CompState {
             output_sbs: true,
             pattern: None,
             calibration: None,
-            layout: WorkLayout::default_for(1),
+            layout: WorkLayout::preset(Preset::Single),
+            focus: 0,
+            fov_h_deg: crate::fov::PRODUCTION_H_DEG,
+            fov_source: "preset production (derived target, not measured)".into(),
             overlay: OverlaySnapshot { cards: vec![], toasts: vec![], focus: None },
         }
     }
@@ -128,11 +138,19 @@ impl CompState {
                 self.software_offsets = *software;
             }
             CompositorCmd::Overlay(o) => self.overlay = o.clone(),
-            CompositorCmd::Layout(l) => self.layout = l.clone(),
+            CompositorCmd::Layout(l) => {
+                self.layout = l.clone();
+                self.focus = self.focus.min(l.monitors.len().saturating_sub(1));
+            }
+            CompositorCmd::Fov { h_deg, source } => {
+                self.fov_h_deg = *h_deg;
+                self.fov_source = source.clone();
+            }
+            CompositorCmd::FocusMonitor { index } => self.focus = *index as usize,
             CompositorCmd::OutputSbs { sbs } => self.output_sbs = *sbs,
             CompositorCmd::Pattern { pattern } => self.pattern = *pattern,
             CompositorCmd::Calibration { view } => self.calibration = view.clone(),
-            CompositorCmd::Orientation(_) | CompositorCmd::Recentre | CompositorCmd::FocusMonitor { .. } => {}
+            CompositorCmd::Orientation(_) | CompositorCmd::Recentre => {}
         }
     }
 }
@@ -219,7 +237,6 @@ pub struct Inner {
     mode_now: Mutex<Mode>,
     overlay: Mutex<OverlayState>,
     layout: Mutex<WorkLayout>,
-    focus_monitor: Mutex<i32>,
     events: broadcast::Sender<ApiEvent>,
     comp: mpsc::UnboundedSender<CompositorCmd>,
     display: Arc<dyn DisplayController>,
@@ -236,6 +253,8 @@ pub struct Inner {
     pub last_overlay_latency_us: AtomicU64,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     comp_state: Mutex<CompState>,
+    layout_store: LayoutStore,
+    capture_report: Mutex<Option<Value>>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
@@ -261,8 +280,7 @@ impl Daemon {
             modes: tokio::sync::Mutex::new(ModeManager::new(cfg.modes.clone())),
             mode_now: Mutex::new(Mode::Off),
             overlay: Mutex::new(OverlayState::default()),
-            layout: Mutex::new(WorkLayout::default_for(1)),
-            focus_monitor: Mutex::new(0),
+            layout: Mutex::new(WorkLayout::preset(Preset::Single)),
             events,
             comp,
             display: platform.display,
@@ -279,10 +297,13 @@ impl Daemon {
             last_overlay_latency_us: AtomicU64::new(0),
             input_tx,
             comp_state: Mutex::new(CompState::new()),
+            layout_store: LayoutStore::new(cfg.dir().join("work_layout.json")),
+            capture_report: Mutex::new(None),
             frame_stats: Mutex::new(None),
             cfg,
         };
         let d = Daemon(Arc::new(inner));
+        d.load_initial_layout();
         d.spawn_input_loop(input_rx);
         d.spawn_overlay_expiry();
         (d, comp_rx)
@@ -390,6 +411,7 @@ impl Daemon {
             warn!(error = %e, "post-connect setup failed");
         }
         self.evaluate_mismatch();
+        self.send_fov(client.info.panel_w as u32, client.info.panel_h as u32);
         self.emit("device_connected", json!({"serial": serial, "firmware": format!("{}.{}.{}", client.info.fw.0, client.info.fw.1, client.info.fw.2), "panel": client.info.panel_type}));
 
         let ka = {
@@ -819,12 +841,118 @@ impl Daemon {
         self.push_overlay();
     }
 
+    fn load_initial_layout(&self) {
+        let layout = match self.0.layout_store.load() {
+            Ok(Some(l)) => {
+                info!(path = %self.0.layout_store.path().display(), "restored saved work layout");
+                l
+            }
+            Ok(None) => self.0.cfg.work.initial_layout().unwrap_or_else(|e| {
+                warn!(error = %e, "invalid [work] config; using the single-monitor preset");
+                WorkLayout::preset(Preset::Single)
+            }),
+            Err(e) => {
+                warn!(error = %e, "saved work layout unusable; using the configured default");
+                self.0.cfg.work.initial_layout().unwrap_or_else(|_| WorkLayout::preset(Preset::Single))
+            }
+        };
+        *self.0.layout.lock().unwrap() = layout.clone();
+        self.comp(CompositorCmd::Layout(layout));
+        self.send_fov(1920, 1080);
+    }
+
+    /// Resolve the configured field of view for a panel size and tell the compositor.
+    fn send_fov(&self, w: u32, h: u32) {
+        match self.0.cfg.display.resolve(w, h) {
+            Ok(Fov { h_deg, source }) => self.comp(CompositorCmd::Fov { h_deg, source }),
+            Err(e) => warn!(error = %e, "invalid [display] field of view; keeping the previous value"),
+        }
+    }
+
+    pub fn overlay_card_count(&self) -> usize {
+        self.0.overlay.lock().unwrap().cards().len()
+    }
+
+    pub fn layout(&self) -> WorkLayout {
+        self.0.layout.lock().unwrap().clone()
+    }
+
+    pub fn focus(&self) -> usize {
+        self.0.comp_state.lock().unwrap().focus
+    }
+
+    /// Replace the layout (validated, saved, pushed to the compositor).
     pub fn set_work_layout(&self, l: WorkLayout) -> Result<(), RpcError> {
         l.validate().map_err(|e| RpcError::Params(e.to_string()))?;
         *self.0.layout.lock().unwrap() = l.clone();
-        *self.0.focus_monitor.lock().unwrap() = 0;
-        self.comp(CompositorCmd::Layout(l));
+        if let Err(e) = self.0.layout_store.save(&l) {
+            warn!(error = %e, "could not save the work layout");
+        }
+        self.comp(CompositorCmd::Layout(l.clone()));
+        self.emit("layout_changed", json!({"preset": l.preset, "monitors": l.monitors.len()}));
         Ok(())
+    }
+
+    pub fn set_preset(&self, p: Preset) -> Result<(), RpcError> {
+        let l = self.layout().with_preset_keeping_assignments(p);
+        self.set_work_layout(l)
+    }
+
+    /// Next preset in the cycle (single -> two -> three -> single).
+    pub fn cycle_layout(&self, forward: bool) -> Result<Preset, RpcError> {
+        let cur = self.layout().preset.unwrap_or_else(|| Preset::from_count(self.layout().monitors.len()));
+        let p = if forward { cur.next() } else { cur.prev() };
+        self.set_preset(p)?;
+        Ok(p)
+    }
+
+    fn edit_layout(&self, f: impl FnOnce(&mut WorkLayout) -> Result<(), crate::worklayout::LayoutError>) -> Result<(), RpcError> {
+        let mut l = self.layout();
+        f(&mut l).map_err(|e| RpcError::Params(e.to_string()))?;
+        l.preset = l.preset.filter(|p| *p == Preset::from_count(l.monitors.len()));
+        self.set_work_layout(l)
+    }
+
+    pub fn set_source(&self, monitor: usize, s: SourceSpec) -> Result<(), RpcError> {
+        self.edit_layout(|l| {
+            l.monitor_mut(monitor)?.source = s;
+            Ok(())
+        })
+    }
+
+    /// `monitor = None` applies to every monitor.
+    pub fn set_scale_mode(&self, monitor: Option<usize>, mode: ScaleMode) -> Result<(), RpcError> {
+        self.edit_layout(|l| {
+            match monitor {
+                Some(i) => l.monitor_mut(i)?.scale = mode,
+                None => l.monitors.iter_mut().for_each(|m| m.scale = mode),
+            }
+            Ok(())
+        })
+    }
+
+    /// Move a 1:1 crop by (dx, dy) source pixels. The compositor clamps it to the source size.
+    pub fn pan_monitor(&self, monitor: usize, dx: i32, dy: i32) -> Result<(), RpcError> {
+        self.edit_layout(|l| {
+            let m = l.monitor_mut(monitor)?;
+            m.pan_x = m.pan_x.saturating_add(dx);
+            m.pan_y = m.pan_y.saturating_add(dy);
+            Ok(())
+        })
+    }
+
+    pub fn set_focus(&self, monitor: usize) -> Result<(), RpcError> {
+        let n = self.layout().monitors.len();
+        if monitor >= n {
+            return Err(RpcError::Params(format!("monitor {monitor} does not exist (layout has {n})")));
+        }
+        self.comp(CompositorCmd::FocusMonitor { index: monitor as i32 });
+        Ok(())
+    }
+
+    /// The compositor reports what it can capture, what it is capturing, permission state and latency.
+    pub fn report_capture(&self, v: Value) {
+        *self.0.capture_report.lock().unwrap() = Some(v);
     }
 
     fn spawn_overlay_expiry(&self) {
@@ -884,7 +1012,13 @@ impl Daemon {
                 if let Some(id) = id {
                     self.push_overlay();
                     self.emit("card_dismissed", json!({"id": id}));
+                } else if self.0.cfg.work.tap_cycles_layout() && self.mode() == Mode::Work {
+                    // nothing to dismiss: a tap steps through the layout presets
+                    self.cycle_layout(true)?;
                 }
+            }
+            Action::NextLayout => {
+                self.cycle_layout(true)?;
             }
             Action::Next | Action::Previous if self.pattern().is_some() => {
                 let p = self.pattern().unwrap();
@@ -899,11 +1033,9 @@ impl Daemon {
                 if moved {
                     self.push_overlay();
                 } else {
-                    let n = self.0.layout.lock().unwrap().monitors.len() as i32;
-                    let mut f = self.0.focus_monitor.lock().unwrap();
-                    *f = (*f + if fwd { 1 } else { n - 1 }) % n.max(1);
-                    let v = *f;
-                    drop(f);
+                    let n = self.layout().monitors.len() as i32;
+                    let cur = self.focus() as i32;
+                    let v = (cur + if fwd { 1 } else { n - 1 }) % n.max(1);
                     self.comp(CompositorCmd::FocusMonitor { index: v });
                 }
             }
@@ -1091,6 +1223,8 @@ impl Daemon {
             "display_warning": st.display_warning,
             "anchor": self.0.anchor.load(Ordering::SeqCst),
             "overlay": {"cards": cards, "toasts": toasts},
+            "work": {"layout": self.0.layout.lock().unwrap().clone(), "focus": self.0.comp_state.lock().unwrap().focus, "fov_h_deg": self.0.comp_state.lock().unwrap().fov_h_deg, "fov_source": self.0.comp_state.lock().unwrap().fov_source.clone()},
+            "capture": self.0.capture_report.lock().unwrap().clone(),
             "calibration": {"valid": cal.valid, "generation": cal.generation, "offsets": cal.offsets, "in_progress": self.0.calib.lock().unwrap().is_some()},
             "last_overlay_latency_us": self.0.last_overlay_latency_us.load(Ordering::Relaxed),
             "pattern": self.pattern(),

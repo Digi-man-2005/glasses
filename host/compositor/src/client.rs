@@ -160,9 +160,12 @@ mod tests {
     fn a_real_daemon_snapshot_deserialises() {
         // the shape of get_compositor_state
         let v = json!({"renderer":"compositor","offsets":{"left_x":3,"left_y":-2,"right_x":1,"right_y":4},"software_offsets":true,"output_sbs":true,"pattern":"crosshair","calibration":null,
-            "layout":{"monitors":[{"source":0,"yaw_deg":0.0,"width_deg":34.0}],"overlay_disparity_px":2},"overlay":{"cards":[],"toasts":[],"focus":null}});
+            "layout":{"monitors":[{"source":"display:0","yaw_deg":0.0,"width_deg":30.0,"scale":"one_to_one","pan_x":0,"pan_y":0}],"overlay_disparity_px":2,"preset":"single"},
+            "focus":0,"fov_h_deg":38.7,"fov_source":"preset production (derived target, not measured)","overlay":{"cards":[],"toasts":[],"focus":null}});
         let s: CompState = serde_json::from_value(v).unwrap();
         assert_eq!(s.pattern, Some(Pattern::Crosshair));
         assert_eq!(s.offsets.left_x, 3);
+        assert_eq!(s.layout.monitors[0].source, glassesd::worklayout::SourceSpec::Display(0));
+        assert_eq!(s.fov_h_deg, 38.7);
     }
 }

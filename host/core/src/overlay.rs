@@ -188,66 +188,7 @@ impl OverlayState {
     }
 }
 
-/// One virtual monitor in the work layout.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MonitorSpec {
-    /// Which captured desktop (0 = primary).
-    pub source: u32,
-    /// Horizontal centre, degrees (0 = straight ahead, + right).
-    pub yaw_deg: f32,
-    /// Angular width, degrees.
-    pub width_deg: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkLayout {
-    pub monitors: Vec<MonitorSpec>,
-    /// Small left/right disparity (pixels) for subtle depth of the overlay.
-    pub overlay_disparity_px: i16,
-}
-
-pub const MAX_MONITORS: usize = 3;
-pub const MAX_SPAN_DEG: f32 = 35.0;
-
-#[derive(Debug, thiserror::Error, PartialEq)]
-pub enum LayoutError {
-    #[error("1 to 3 monitors supported")]
-    Count,
-    #[error("layout spans {0:.1}° but must stay within the central {MAX_SPAN_DEG}°")]
-    Span(f32),
-    #[error("monitor widths must be between 5° and 35°")]
-    Width,
-    #[error("overlay disparity must be within ±8 px")]
-    Disparity,
-}
-
-impl WorkLayout {
-    pub fn default_for(n: usize) -> WorkLayout {
-        let n = n.clamp(1, MAX_MONITORS);
-        let width = MAX_SPAN_DEG / n as f32 - 1.0;
-        let pitch = MAX_SPAN_DEG / n as f32;
-        let monitors = (0..n).map(|i| MonitorSpec { source: i as u32, yaw_deg: (i as f32 - (n as f32 - 1.0) / 2.0) * pitch, width_deg: width }).collect();
-        WorkLayout { monitors, overlay_disparity_px: 2 }
-    }
-
-    pub fn validate(&self) -> Result<(), LayoutError> {
-        if self.monitors.is_empty() || self.monitors.len() > MAX_MONITORS {
-            return Err(LayoutError::Count);
-        }
-        if self.monitors.iter().any(|m| !(5.0..=MAX_SPAN_DEG).contains(&m.width_deg)) {
-            return Err(LayoutError::Width);
-        }
-        let lo = self.monitors.iter().map(|m| m.yaw_deg - m.width_deg / 2.0).fold(f32::MAX, f32::min);
-        let hi = self.monitors.iter().map(|m| m.yaw_deg + m.width_deg / 2.0).fold(f32::MIN, f32::max);
-        if hi - lo > MAX_SPAN_DEG + 0.01 {
-            return Err(LayoutError::Span(hi - lo));
-        }
-        if self.overlay_disparity_px.abs() > 8 {
-            return Err(LayoutError::Disparity);
-        }
-        Ok(())
-    }
-}
+pub use crate::worklayout::{LayoutError, MonitorSpec, WorkLayout, MAX_MONITORS, MAX_SPAN_DEG};
 
 #[cfg(test)]
 mod tests {
@@ -318,28 +259,5 @@ mod tests {
         assert!(o.dismiss_focused().is_some());
         assert!(o.dismiss_focused().is_none());
         assert!(!o.focus_next());
-    }
-
-    #[test]
-    fn default_layouts_are_valid_and_within_35_degrees() {
-        for n in 1..=3 {
-            let l = WorkLayout::default_for(n);
-            assert_eq!(l.monitors.len(), n);
-            l.validate().unwrap();
-        }
-    }
-
-    #[test]
-    fn layout_validation() {
-        let mut l = WorkLayout::default_for(3);
-        l.monitors[2].yaw_deg = 40.0;
-        assert!(matches!(l.validate(), Err(LayoutError::Span(_))));
-        assert_eq!(WorkLayout { monitors: vec![], overlay_disparity_px: 0 }.validate(), Err(LayoutError::Count));
-        let mut l = WorkLayout::default_for(1);
-        l.overlay_disparity_px = 20;
-        assert_eq!(l.validate(), Err(LayoutError::Disparity));
-        let mut l = WorkLayout::default_for(1);
-        l.monitors[0].width_deg = 2.0;
-        assert_eq!(l.validate(), Err(LayoutError::Width));
     }
 }

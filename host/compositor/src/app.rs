@@ -52,11 +52,14 @@ struct Content {
     software_offsets: bool,
     sbs: bool,
     connected: bool,
+    fov_h_deg: f32,
+    layout: glassesd::worklayout::WorkLayout,
+    focus: usize,
 }
 
 impl Default for Content {
     fn default() -> Self {
-        Content { renderer: RendererPath::Compositor, pattern: None, calibration: None, offsets: EyeOffsets::ZERO, software_offsets: true, sbs: true, connected: false }
+        Content { renderer: RendererPath::Compositor, pattern: None, calibration: None, offsets: EyeOffsets::ZERO, software_offsets: true, sbs: true, connected: false, fov_h_deg: glassesd::fov::PRODUCTION_H_DEG, layout: glassesd::worklayout::WorkLayout::preset(glassesd::worklayout::Preset::Single), focus: 0 }
     }
 }
 
@@ -226,7 +229,7 @@ impl App {
         match e {
             ClientEvent::Connected { state, panel } => {
                 tracing::info!("connected to glassesd (renderer {:?}, pattern {:?})", state.renderer, state.pattern);
-                self.content = Content { renderer: state.renderer, pattern: state.pattern, calibration: state.calibration, offsets: state.offsets, software_offsets: state.software_offsets, sbs: state.output_sbs, connected: true };
+                self.content = Content { renderer: state.renderer, pattern: state.pattern, calibration: state.calibration, offsets: state.offsets, software_offsets: state.software_offsets, sbs: state.output_sbs, connected: true, fov_h_deg: state.fov_h_deg, layout: state.layout, focus: state.focus };
                 if let Some(p) = panel {
                     if p != self.eye && self.opts.eye.is_none() {
                         self.eye = p;
@@ -268,7 +271,20 @@ impl App {
                     self.images_dirty = true;
                 }
             }
-            CompositorCmd::Overlay(_) | CompositorCmd::Layout(_) | CompositorCmd::FocusMonitor { .. } | CompositorCmd::Recentre | CompositorCmd::Orientation(_) => {} // M3/M4
+            CompositorCmd::Fov { h_deg, .. } => {
+                self.content.fov_h_deg = h_deg;
+                self.images_dirty = true;
+            }
+            CompositorCmd::Layout(l) => {
+                self.content.focus = self.content.focus.min(l.monitors.len().saturating_sub(1));
+                self.content.layout = l;
+                self.images_dirty = true;
+            }
+            CompositorCmd::FocusMonitor { index } => {
+                self.content.focus = index as usize;
+                self.images_dirty = true;
+            }
+            CompositorCmd::Overlay(_) | CompositorCmd::Recentre | CompositorCmd::Orientation(_) => {}
         }
     }
 
