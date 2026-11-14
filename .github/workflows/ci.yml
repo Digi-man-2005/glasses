@@ -1,0 +1,57 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (hardware transports on)
+        run: cargo build --workspace --all-targets
+      - name: Test (protocol, daemon, simulator integration)
+        run: cargo test --workspace
+      - name: Build simulator-only daemon
+        run: cargo build -p glassesd --no-default-features
+      - name: Shared vectors are current
+        shell: bash
+        run: git diff --exit-code protocol/vectors.json
+
+  firmware-core:
+    name: firmware core C tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test against protocol/vectors.json (ASan + UBSan)
+        run: |
+          rm -f firmware/test/vectors_gen.h
+          make -C firmware test
+
+  firmware-build:
+    name: firmware ESP32-S3 build (ESP-IDF 5.3)
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.3.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        working-directory: firmware
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target esp32s3
+          idf.py build

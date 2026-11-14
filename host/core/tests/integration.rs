@@ -1,0 +1,355 @@
+//! Daemon + simulator integration tests (no hardware).
+
+use futures_util::{SinkExt, StreamExt};
+use glasses_sim::{spawn, ModelConfig, SimHandle};
+use glassesd::api;
+use glassesd::config::Config;
+use glassesd::daemon::*;
+use glassesd::display::{FakeDisplay, StubAudio};
+use glassesd::input::{InputEvent, Source};
+use glasses_proto::*;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Rig {
+    sim: SimHandle,
+    d: Daemon,
+    comp: UnboundedReceiver<CompositorCmd>,
+    display: Arc<FakeDisplay>,
+    dir: std::path::PathBuf,
+}
+
+async fn rig(name: &str, start_mode: &str) -> Rig {
+    let sim = spawn(0, ModelConfig { thermal_step_ms: 50, ..Default::default() }).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("glasses-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"{start_mode}\"\nkeepalive_ms = 100\nlease_ms = 600\n", dir.to_str().unwrap())).unwrap();
+    let display = Arc::new(FakeDisplay::new(vec![]));
+    let (d, comp) = Daemon::new(cfg, Platform { display: display.clone(), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    Rig { sim, d, comp, display, dir }
+}
+
+async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+async fn wait_mode(r: &Rig, m: Mode) {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if r.d.mode() == m {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("mode never became {m:?}, is {:?}", r.d.mode());
+}
+
+fn drain(rx: &mut UnboundedReceiver<CompositorCmd>) -> Vec<CompositorCmd> {
+    let mut v = vec![];
+    while let Ok(c) = rx.try_recv() {
+        v.push(c);
+    }
+    v
+}
+
+#[tokio::test]
+async fn connects_claims_ownership_and_enters_work() {
+    let r = rig("connect", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.sim.with_model(|m| {
+        assert!(m.host_owned());
+        assert_eq!(m.mode(), Mode::Work);
+        assert_eq!(m.video_setting(), VideoFormat::Sbs);
+        assert_eq!(m.dimming(), 0);
+    });
+    let st = r.d.status().await;
+    assert_eq!(st["connected"], true);
+    assert_eq!(st["device"]["serial"], "GL-SIM00001");
+    // SBS at the OS level: 2 x 1920 by 1080
+    let calls = r.display.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|m| m.width == 3840 && m.height == 1080 && m.hz == 60), "{calls:?}");
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn work_game_switch_is_fast_reversible_and_applies_bundle() {
+    let mut r = rig("switch", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    drain(&mut r.comp);
+    let t = Instant::now();
+    r.d.set_mode(Mode::Game).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "switch took {:?}", t.elapsed());
+    r.sim.with_model(|m| {
+        assert_eq!(m.mode(), Mode::Game);
+        assert_eq!(m.dimming(), 800);
+        assert_eq!(m.video_setting(), VideoFormat::Auto);
+    });
+    assert!(drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Renderer(glassesd::mode::RendererPath::Passthrough))));
+    // reversible
+    r.d.revert_mode().await.unwrap();
+    assert_eq!(r.d.mode(), Mode::Work);
+    r.sim.with_model(|m| assert_eq!((m.mode(), m.dimming()), (Mode::Work, 0)));
+    // invalid transition is refused and changes nothing
+    r.d.set_mode(Mode::Off).await.unwrap();
+    assert!(r.d.set_mode(Mode::Game).await.is_err());
+    assert_eq!(r.d.mode(), Mode::Off);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn ring_events_are_forwarded_not_acted_on_by_firmware_when_hosted() {
+    let r = rig("ring", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let mut ev = r.d.subscribe();
+    // double tap in WORK toggles to GAME on the host; firmware must not also toggle video
+    r.sim.ring(RingKind::DoubleTap);
+    wait_mode(&r, Mode::Game).await;
+    r.sim.with_model(|m| assert!(m.local_actions.is_empty(), "firmware acted while hosted: {:?}", m.local_actions));
+    // the event reached API subscribers with its mapped action
+    let mut saw = false;
+    while let Ok(e) = ev.try_recv() {
+        if e.method == "ring_event" && e.params["action"] == "toggle_mode" {
+            saw = true;
+        }
+    }
+    assert!(saw, "no ring_event notification");
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn unplug_replug_does_not_crash_and_restores_mode() {
+    let r = rig("replug", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_mode(Mode::Game).await.unwrap();
+    let mut ev = r.d.subscribe();
+    r.sim.disconnect_clients();
+    until("disconnect event", || ev.try_recv().map(|e| e.method == "device_disconnected").unwrap_or(false)).await;
+    assert!(r.d.set_dimming(100).await.is_err(), "calls while unplugged must fail cleanly");
+    // reconnects on its own; sim lost host ownership meanwhile, daemon re-applies GAME
+    until("reconnected in GAME", || r.d.mode() == Mode::Game && r.sim.with_model(|m| m.host_owned() && m.mode() == Mode::Game && m.dimming() == 800)).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn video_format_follows_source_when_auto() {
+    let mut r = rig("auto", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_mode(Mode::Game).await.unwrap(); // game = auto
+    drain(&mut r.comp);
+    // announce a new source format the way firmware does: through the wire
+    let c = {
+        let s = tokio::net::TcpStream::connect(r.sim.addr).await.unwrap();
+        glassesd::device::DeviceClient::connect(s).await.unwrap()
+    };
+    c.call(Request::SimSetVideo { detected: Detected::Sbs, width: 3840, height: 1080, hz: 90 }).await.unwrap();
+    until("compositor told SBS", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::OutputSbs(true)))).await;
+    let calls = r.display.calls.lock().unwrap().clone();
+    assert!(calls.last().unwrap().width == 3840);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn cards_reach_compositor_within_50ms_and_expire() {
+    let mut r = rig("cards", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    drain(&mut r.comp);
+    let t = Instant::now();
+    let id = r.d.show_card(None, "Answer".into(), "**42**".into(), None, Some(300)).unwrap();
+    let cmd = r.comp.recv().await.unwrap();
+    assert!(t.elapsed() < Duration::from_millis(50), "took {:?}", t.elapsed());
+    match cmd {
+        CompositorCmd::Overlay(s) => assert_eq!(s.cards[0].id, id),
+        c => panic!("unexpected {c:?}"),
+    }
+    // ttl removes it
+    until("expiry", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Overlay(s) if s.cards.is_empty()))).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn thermal_warning_shows_toast_and_event() {
+    let mut r = rig("thermal", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let mut ev = r.d.subscribe();
+    drain(&mut r.comp);
+    r.sim.with_model(|m| {
+        m.handle(0, Request::SimSetTemp(520));
+    });
+    until("thermal event", || ev.try_recv().map(|e| e.method == "thermal_warning").unwrap_or(false)).await;
+    until("toast", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Overlay(s) if !s.toasts.is_empty()))).await;
+    assert!(r.d.status().await["thermal"]["cap_permille"].as_u64().unwrap() < 1000);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn calibration_session_saves_to_host_and_device() {
+    let r = rig("calib", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.start_calibration().await.unwrap();
+    // ring: swipe next nudges left eye x by +1, tap switches axis to vertical
+    for _ in 0..3 {
+        r.d.inject(InputEvent { kind: RingKind::SwipeNext, source: Source::Api });
+    }
+    r.d.calibration_nudge(glassesd::calibration::Eye::Right, 0, 2).await.unwrap();
+    until("live offsets on device", || r.sim.with_model(|m| m.offsets().left_x == 3)).await;
+    let res = r.d.finish_calibration(true).await.unwrap();
+    assert_eq!(res["saved"], true);
+    r.sim.with_model(|m| {
+        assert!(m.flash_calibration().valid);
+        assert_eq!(m.flash_calibration().offsets, EyeOffsets { left_x: 3, left_y: 0, right_x: 0, right_y: 2 });
+    });
+    let on_disk = std::fs::read_to_string(r.dir.join("calibration/GL-SIM00001.json")).unwrap();
+    assert!(on_disk.contains("\"left_x\": 3"));
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn cancel_restores_offsets() {
+    let r = rig("cancel", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.start_calibration().await.unwrap();
+    r.d.calibration_nudge(glassesd::calibration::Eye::Left, 9, 9).await.unwrap();
+    let res = r.d.finish_calibration(false).await.unwrap();
+    assert_eq!(res["saved"], false);
+    r.sim.with_model(|m| assert_eq!(m.offsets(), EyeOffsets::ZERO));
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn anchor_only_in_game_and_streams_orientation() {
+    let mut r = rig("anchor", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    assert!(r.d.set_anchor(true).await.is_err(), "anchor must be refused in WORK");
+    r.d.set_mode(Mode::Game).await.unwrap();
+    r.sim.with_model(|m| assert!(!m.imu_enabled(), "default game path keeps the IMU off"));
+    drain(&mut r.comp);
+    r.d.set_anchor(true).await.unwrap();
+    until("orientation", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Orientation(_)))).await;
+    r.d.set_anchor(false).await.unwrap();
+    r.sim.with_model(|m| assert!(!m.imu_enabled()));
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+// ───────────── API over a real WebSocket ─────────────
+
+async fn ws_connect(addr: std::net::SocketAddr, token_query: Option<&str>, origin: bool) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = match token_query {
+        Some(t) => format!("ws://{addr}/?token={t}"),
+        None => format!("ws://{addr}/"),
+    };
+    let mut req = url.into_client_request().unwrap();
+    if origin {
+        req.headers_mut().insert("origin", "http://evil.example".parse().unwrap());
+    }
+    tokio_tungstenite::connect_async(req).await.map(|(s, _)| s)
+}
+
+async fn rpc(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, id: u32, method: &str, params: Value) -> Value {
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())).await.unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if v["id"] == id {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_api_auth_and_methods() {
+    let r = rig("api", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let token = "t".repeat(40);
+    let addr = api::serve(r.d.clone(), 0, token.clone()).await.unwrap();
+    assert!(addr.ip().is_loopback());
+
+    // auth: none, wrong, and browser-origin are all refused
+    assert!(ws_connect(addr, None, false).await.is_err());
+    assert!(ws_connect(addr, Some("wrong"), false).await.is_err());
+    assert!(ws_connect(addr, Some(&token), true).await.is_err());
+
+    let mut ws = ws_connect(addr, Some(&token), false).await.unwrap();
+    let v = rpc(&mut ws, 1, "get_status", json!({})).await;
+    assert_eq!(v["result"]["mode"], "work");
+
+    let t = Instant::now();
+    let v = rpc(&mut ws, 2, "show_card", json!({"title": "Hello", "body": "from the API", "ttl_ms": 5000})).await;
+    assert!(v["result"]["id"].is_string());
+    assert!(t.elapsed() < Duration::from_millis(50) , "round trip {:?}", t.elapsed());
+
+    let v = rpc(&mut ws, 3, "set_mode", json!({"mode": "game"})).await;
+    assert_eq!(v["result"]["mode"], "game");
+    // events arrive as notifications
+    // errors are structured
+    assert_eq!(rpc(&mut ws, 4, "nope", json!({})).await["error"]["code"], -32601);
+    assert_eq!(rpc(&mut ws, 5, "set_dimming", json!({"permille": "x"})).await["error"]["code"], -32602);
+    assert_eq!(rpc(&mut ws, 6, "set_dimming", json!({"permille": 2000})).await["error"]["code"], -32000);
+    assert_eq!(rpc(&mut ws, 7, "set_mode", json!({"mode": "work", "extra": 1})).await["error"]["code"], -32602);
+    let v = rpc(&mut ws, 8, "inject_input", json!({"kind": "double_tap"})).await;
+    assert!(v["result"].is_object());
+    wait_mode(&r, Mode::Work).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn no_hardware_is_a_clear_error_not_a_crash() {
+    let dir = std::env::temp_dir().join(format!("glasses-it-nohw-{}", std::process::id()));
+    let cfg = Config::from_toml(&format!("config_dir = {:?}", dir.to_str().unwrap())).unwrap();
+    let (d, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(NoHardwareConnector) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    let e = d.set_mode(Mode::Work).await.unwrap_err();
+    assert!(e.to_string().contains("no glasses connected"));
+    assert_eq!(d.status().await["connected"], false);
+    // overlay still works without hardware (cards queue for when the display appears)
+    assert!(d.show_card(None, "x".into(), "".into(), None, None).is_ok());
+}
+
+#[tokio::test]
+async fn newer_host_calibration_is_pushed_to_a_blank_device_on_connect() {
+    let dir = std::env::temp_dir().join(format!("glasses-it-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = glassesd::calibration::CalibStore::new(dir.join("calibration"));
+    let host = Calibration { valid: true, generation: 5, offsets: EyeOffsets { left_x: 4, left_y: -2, right_x: 1, right_y: 0 }, ..Default::default() };
+    store.save("GL-SIM00001", &host).unwrap();
+
+    let sim = spawn(0, ModelConfig::default()).await.unwrap();
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", dir.to_str().unwrap())).unwrap();
+    let (d, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("calibration pushed", || sim.with_model(|m| m.flash_calibration().generation == 5)).await;
+    sim.with_model(|m| assert_eq!(m.flash_calibration().offsets, host.offsets));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn newer_device_calibration_is_pulled_to_host_on_connect() {
+    let dir = std::env::temp_dir().join(format!("glasses-it-pull-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sim = spawn(0, ModelConfig::default()).await.unwrap();
+    sim.with_model(|m| {
+        m.handle(0, Request::SetEyeOffsets(EyeOffsets { left_x: 7, left_y: 0, right_x: 0, right_y: 0 }));
+        m.handle(0, Request::SaveCalibration);
+    });
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", dir.to_str().unwrap())).unwrap();
+    let (d, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    let path = dir.join("calibration/GL-SIM00001.json");
+    until("mirrored to host", || path.exists()).await;
+    assert!(std::fs::read_to_string(&path).unwrap().contains("\"left_x\": 7"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

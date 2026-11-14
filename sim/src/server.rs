@@ -1,0 +1,162 @@
+//! TCP server around [`DeviceModel`]; identical byte stream to the USB CDC link.
+
+use crate::model::{DeviceModel, ModelConfig};
+use glasses_proto::frame::{self, Decoder, Frame, Kind};
+use glasses_proto::*;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, info, warn};
+
+#[derive(Clone)]
+pub struct SimHandle {
+    pub addr: SocketAddr,
+    model: Arc<Mutex<DeviceModel>>,
+    events: broadcast::Sender<Event>,
+    start: Instant,
+    drop_tx: broadcast::Sender<()>,
+}
+
+impl SimHandle {
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    /// Inspect/modify the model (tests, console).
+    pub fn with_model<R>(&self, f: impl FnOnce(&mut DeviceModel) -> R) -> R {
+        f(&mut self.model.lock().unwrap())
+    }
+    /// Simulate the ring (or button) producing an event: ownership rule applies.
+    pub fn ring(&self, kind: RingKind) {
+        let now = self.now_ms();
+        let ev = self.model.lock().unwrap().ring_input(now, kind);
+        for e in ev {
+            let _ = self.events.send(e);
+        }
+    }
+    pub fn button(&self, a: ButtonAction) {
+        let now = self.now_ms();
+        let ev = self.model.lock().unwrap().button_input(now, a);
+        for e in ev {
+            let _ = self.events.send(e);
+        }
+    }
+    /// Close every client connection (simulates unplug). The listener stays up (replug).
+    pub fn disconnect_clients(&self) {
+        let _ = self.drop_tx.send(());
+    }
+}
+
+/// Start the simulator on `127.0.0.1:port` (0 = ephemeral).
+pub async fn spawn(port: u16, cfg: ModelConfig) -> std::io::Result<SimHandle> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let addr = listener.local_addr()?;
+    let (events, _) = broadcast::channel(1024);
+    let (drop_tx, _) = broadcast::channel(4);
+    let start = Instant::now();
+    let h = SimHandle { addr, model: Arc::new(Mutex::new(DeviceModel::new(cfg, 0))), events, start, drop_tx };
+    info!(%addr, "simulator listening");
+
+    // housekeeping + IMU ticker
+    let t = h.clone();
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_millis(5));
+        let mut last_imu = 0u64;
+        loop {
+            iv.tick().await;
+            let now = t.now_ms();
+            let (evs, imu) = {
+                let mut m = t.model.lock().unwrap();
+                let evs = m.tick(now);
+                let period = 1000 / m.imu_rate().max(1) as u64;
+                let imu = if m.imu_enabled() && now >= last_imu + period {
+                    last_imu = now;
+                    Some(m.imu_sample(now))
+                } else {
+                    None
+                };
+                (evs, imu)
+            };
+            for e in evs.into_iter().chain(imu.map(Event::ImuSample)) {
+                let _ = t.events.send(e);
+            }
+        }
+    });
+
+    let hh = h.clone();
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((sock, peer)) => {
+                    debug!(%peer, "client connected");
+                    let c = hh.clone();
+                    tokio::spawn(async move { serve(c, sock).await });
+                }
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    break;
+                }
+            }
+        }
+    });
+    Ok(h)
+}
+
+async fn serve(h: SimHandle, sock: TcpStream) {
+    let (mut rd, mut wr) = sock.into_split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(async move {
+        while let Some(b) = rx.recv().await {
+            if wr.write_all(&b).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut evs = h.events.subscribe();
+    let mut drop_rx = h.drop_tx.subscribe();
+    let etx = tx.clone();
+    let fwd = tokio::spawn(async move {
+        let mut seq = 0u16;
+        while let Ok(e) = evs.recv().await {
+            seq = seq.wrapping_add(1);
+            if etx.send(frame::encode(&e.to_frame(seq)).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut dec = Decoder::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let n = tokio::select! {
+            r = rd.read(&mut buf) => match r { Ok(0) | Err(_) => break, Ok(n) => n },
+            _ = drop_rx.recv() => break,
+        };
+        for item in dec.push(&buf[..n]) {
+            let Ok(f) = item else { continue };
+            if f.kind != Kind::Request {
+                continue;
+            }
+            let (status, body, evs) = match Request::decode(f.msg, &f.payload) {
+                Ok(Some(req)) => {
+                    let now = h.now_ms();
+                    let mut m = h.model.lock().unwrap();
+                    m.rx_bad_frames = dec.bad_frames;
+                    m.handle(now, req)
+                }
+                Ok(None) => (Status::UnknownMsg, ResponseBody::Empty, vec![]),
+                Err(_) => (Status::BadLength, ResponseBody::Empty, vec![]),
+            };
+            let resp: Frame = encode_response(f.msg, f.seq, status, &body);
+            let _ = tx.send(frame::encode(&resp).unwrap());
+            for e in evs {
+                let _ = h.events.send(e);
+            }
+        }
+    }
+    fwd.abort();
+    drop(tx);
+    let _ = writer.await;
+}

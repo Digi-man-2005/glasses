@@ -1,0 +1,72 @@
+/* Device logic: command handling, host ownership lease, STANDALONE ring/button
+ * mapping, thermal policy. Pure and clock-free (callers pass now_ms), so the
+ * identical code runs in the host unit tests and on the ESP32-S3. */
+#ifndef GL_DEV_H
+#define GL_DEV_H
+#include "gl_calib.h"
+#include "gl_drivers.h"
+#include "gl_frame.h"
+
+enum { GL_MODE_OFF = 0, GL_MODE_WORK = 1, GL_MODE_GAME = 2 };
+enum { GL_VF_AUTO = 0, GL_VF_2D = 1, GL_VF_SBS = 2 };
+enum { GL_RING_TAP = 0, GL_RING_DOUBLE = 1, GL_RING_LONG = 2, GL_RING_NEXT = 3, GL_RING_PREV = 4, GL_RING_KINDS = 5 };
+enum { GL_BTN_PRESS = 0, GL_BTN_RELEASE = 1, GL_BTN_CLICK = 2, GL_BTN_DOUBLE = 3, GL_BTN_LONG = 4 };
+enum { GL_ST_OK = 0, GL_ST_UNKNOWN_MSG = 1, GL_ST_BAD_LENGTH = 2, GL_ST_BAD_ARG = 3, GL_ST_UNSUPPORTED = 4, GL_ST_BUSY = 5, GL_ST_HW = 6, GL_ST_THERMAL = 7, GL_ST_FLASH = 8 };
+enum { GL_ACT_NONE = 0, GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN, GL_ACT_SLEEP_WAKE };
+enum { GL_TH_CLEAR = 0, GL_TH_REDUCED = 1, GL_TH_CRITICAL = 2 };
+
+enum {
+    GL_MSG_GET_INFO = 1, GL_MSG_PING, GL_MSG_SET_MODE, GL_MSG_SET_BRIGHTNESS, GL_MSG_SET_DIMMING, GL_MSG_SET_PANEL_POWER,
+    GL_MSG_SET_VIDEO_FORMAT, GL_MSG_SET_REFRESH_HINT, GL_MSG_SET_EYE_OFFSETS, GL_MSG_GET_CALIBRATION, GL_MSG_IMU_ENABLE,
+    GL_MSG_IMU_RECENTRE, GL_MSG_SET_CALIBRATION, GL_MSG_SAVE_CALIBRATION, GL_MSG_HOST_CLAIM,
+    GL_EV_BUTTON = 0x0101, GL_EV_THERMAL = 0x0102, GL_EV_FAULT = 0x0103, GL_EV_VIDEO_FORMAT = 0x0104, GL_EV_RING = 0x0105
+};
+
+typedef struct gl_dev gl_dev_t;
+/* Called for each event the device wants to send to the host. */
+typedef void (*gl_emit_fn)(void *ctx, uint16_t msg, const uint8_t *payload, size_t len);
+
+struct gl_dev {
+    gl_drivers_t drv;
+    gl_emit_fn emit;
+    void *emit_ctx;
+
+    char serial[24];
+    char panel_type[16];
+    uint8_t fw[3], hw_revision, reset_reason;
+    uint16_t panel_w, panel_h;
+    uint32_t caps;
+
+    uint8_t mode, video_setting, video_detected;
+    uint16_t brightness_req, dimming, persisted_dimming, imu_rate;
+    bool panel_on, imu_enabled, ring_connected;
+    int16_t temp_x10;
+
+    bool host_owned;
+    uint16_t lease_ms;
+    uint32_t lease_expires; /* valid when host_owned */
+
+    uint8_t mapping[GL_RING_KINDS]; /* GL_ACT_*; flash-backed */
+
+    uint16_t cap_permille;
+    uint32_t last_thermal_step;
+    bool thermal_stepped;
+    int16_t thermal_limit_x10, thermal_hysteresis_x10;
+    uint32_t thermal_step_ms;
+
+    gl_calib_t ram_calib, flash_calib;
+    uint32_t start_ms;
+    uint32_t rx_bad_frames;
+};
+
+void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *emit_ctx, uint32_t now_ms);
+/* Handle one REQUEST. Writes status byte + body into `resp`, sets *resp_len. */
+void gl_dev_handle(gl_dev_t *d, uint32_t now_ms, const gl_frame_t *req, uint8_t *resp, size_t *resp_len);
+/* Ring or button input. Ownership rule: hosted -> forward, standalone -> act. */
+void gl_dev_ring_input(gl_dev_t *d, uint32_t now_ms, uint8_t kind);
+void gl_dev_button_input(gl_dev_t *d, uint32_t now_ms, uint8_t action);
+/* Lease expiry and thermal policy. Call every ~100 ms. */
+void gl_dev_tick(gl_dev_t *d, uint32_t now_ms);
+void gl_dev_video_changed(gl_dev_t *d, uint8_t detected, uint16_t w, uint16_t h, uint16_t hz);
+uint16_t gl_dev_applied_brightness(const gl_dev_t *d);
+#endif

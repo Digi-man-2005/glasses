@@ -1,0 +1,883 @@
+//! glassesd core: device supervision, mode execution, input, overlay, calibration.
+
+use crate::calibration::{plan_sync, CalibSession, CalibStore, Eye};
+use crate::config::Config;
+use crate::device::{DeviceClient, DeviceError, DeviceMsg};
+use crate::display::{mode_for, AudioController, DisplayController};
+use crate::imu::{ImuPipeline, Quat};
+use crate::input::{Action, InputEvent, InputRouter, Mapping, Source};
+use crate::mode::{ModeError, ModeManager, RendererPath, Step};
+use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast, WorkLayout};
+use glasses_proto::calib::SyncAction;
+use glasses_proto::*;
+use serde_json::{json, Value};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tracing::{debug, error, info, warn};
+
+pub const SWITCH_BUDGET: Duration = Duration::from_secs(2);
+pub const CARD_BUDGET_MS: u128 = 50;
+
+pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
+pub type BoxedStream = Box<dyn AsyncStream>;
+
+/// Finds and opens the control link. USB (CDC) discovery is a later milestone.
+pub trait Connector: Send + Sync {
+    fn connect(&self) -> Pin<Box<dyn Future<Output = std::io::Result<BoxedStream>> + Send + '_>>;
+}
+
+pub struct TcpConnector(pub String);
+
+impl Connector for TcpConnector {
+    fn connect(&self) -> Pin<Box<dyn Future<Output = std::io::Result<BoxedStream>> + Send + '_>> {
+        Box::pin(async move {
+            let s = tokio::net::TcpStream::connect(&self.0).await?;
+            Ok(Box::new(s) as BoxedStream)
+        })
+    }
+}
+
+/// Used when the daemon is built without the `hardware` feature: always "not found",
+/// with a message that says why.
+pub struct NoHardwareConnector;
+
+impl Connector for NoHardwareConnector {
+    fn connect(&self) -> Pin<Box<dyn Future<Output = std::io::Result<BoxedStream>> + Send + '_>> {
+        Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::NotFound, "built without the `hardware` feature; set device.sim_addr to use the simulator")) })
+    }
+}
+
+/// Everything the compositor needs, pushed as state changes.
+#[derive(Debug, Clone)]
+pub enum CompositorCmd {
+    Renderer(RendererPath),
+    Offsets(EyeOffsets),
+    Overlay(OverlaySnapshot),
+    Layout(WorkLayout),
+    Orientation(Quat),
+    Recentre,
+    FocusMonitor(i32),
+    /// Calibration pattern on/off with the working offsets.
+    Calibration(Option<CalibView>),
+    OutputSbs(bool),
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlaySnapshot {
+    pub cards: Vec<Card>,
+    pub toasts: Vec<Toast>,
+    pub focus: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CalibView {
+    pub offsets: EyeOffsets,
+    pub eye: Eye,
+    pub vertical_axis: bool,
+    pub vertical_ok: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RpcError {
+    #[error("method not found: {0}")]
+    NotFound(String),
+    #[error("invalid params: {0}")]
+    Params(String),
+    #[error("no glasses connected")]
+    NoDevice,
+    #[error("{0}")]
+    App(String),
+}
+
+impl RpcError {
+    pub fn code(&self) -> i32 {
+        match self {
+            RpcError::NotFound(_) => -32601,
+            RpcError::Params(_) => -32602,
+            RpcError::NoDevice => -32001,
+            RpcError::App(_) => -32000,
+        }
+    }
+}
+
+impl From<DeviceError> for RpcError {
+    fn from(e: DeviceError) -> Self {
+        match e {
+            DeviceError::Disconnected => RpcError::NoDevice,
+            e => RpcError::App(format!("device: {e}")),
+        }
+    }
+}
+impl From<ModeError> for RpcError {
+    fn from(e: ModeError) -> Self {
+        RpcError::App(e.to_string())
+    }
+}
+impl From<OverlayError> for RpcError {
+    fn from(e: OverlayError) -> Self {
+        RpcError::Params(e.to_string())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    video: (Option<Detected>, u16, u16, u16),
+    video_setting: Option<VideoFormat>,
+    thermal: Option<(ThermalLevel, u16, i16)>,
+    ring_on_glasses: bool,
+    display_warning: Option<String>,
+    refresh_hz: u16,
+}
+
+pub struct Inner {
+    cfg: Config,
+    start: Instant,
+    state: Mutex<State>,
+    modes: tokio::sync::Mutex<ModeManager>,
+    mode_now: Mutex<Mode>,
+    overlay: Mutex<OverlayState>,
+    layout: Mutex<WorkLayout>,
+    focus_monitor: Mutex<i32>,
+    events: broadcast::Sender<ApiEvent>,
+    comp: mpsc::UnboundedSender<CompositorCmd>,
+    display: Arc<dyn DisplayController>,
+    audio: Arc<dyn AudioController>,
+    store: CalibStore,
+    mapping: Mapping,
+    router: Mutex<InputRouter>,
+    calib: Mutex<Option<CalibSession>>,
+    calib_cache: Mutex<Calibration>,
+    imu: Mutex<ImuPipeline>,
+    anchor: AtomicBool,
+    device: RwLock<Option<Arc<DeviceClient>>>,
+    connector: Arc<dyn Connector>,
+    pub last_overlay_latency_us: AtomicU64,
+    input_tx: mpsc::UnboundedSender<InputEvent>,
+}
+
+#[derive(Clone)]
+pub struct Daemon(pub Arc<Inner>);
+
+pub struct Platform {
+    pub display: Arc<dyn DisplayController>,
+    pub audio: Arc<dyn AudioController>,
+    pub connector: Arc<dyn Connector>,
+}
+
+impl Daemon {
+    /// Build the daemon. Returns the compositor command stream.
+    pub fn new(cfg: Config, platform: Platform) -> (Daemon, mpsc::UnboundedReceiver<CompositorCmd>) {
+        let (events, _) = broadcast::channel(256);
+        let (comp, comp_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let store = CalibStore::new(cfg.dir().join("calibration"));
+        let inner = Inner {
+            start: Instant::now(),
+            state: Mutex::new(State { refresh_hz: 60, ..Default::default() }),
+            modes: tokio::sync::Mutex::new(ModeManager::new(cfg.modes.clone())),
+            mode_now: Mutex::new(Mode::Off),
+            overlay: Mutex::new(OverlayState::default()),
+            layout: Mutex::new(WorkLayout::default_for(1)),
+            focus_monitor: Mutex::new(0),
+            events,
+            comp,
+            display: platform.display,
+            audio: platform.audio,
+            store,
+            mapping: Mapping::from_cfg(&cfg.input),
+            router: Mutex::new(InputRouter::new()),
+            calib: Mutex::new(None),
+            calib_cache: Mutex::new(Calibration::default()),
+            imu: Mutex::new(ImuPipeline::new(cfg.imu.build())),
+            anchor: AtomicBool::new(false),
+            device: RwLock::new(None),
+            connector: platform.connector,
+            last_overlay_latency_us: AtomicU64::new(0),
+            input_tx,
+            cfg,
+        };
+        let d = Daemon(Arc::new(inner));
+        d.spawn_input_loop(input_rx);
+        d.spawn_overlay_expiry();
+        (d, comp_rx)
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.0.start.elapsed().as_millis() as u64
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ApiEvent> {
+        self.0.events.subscribe()
+    }
+
+    fn emit(&self, method: &str, params: Value) {
+        let _ = self.0.events.send(ApiEvent { method: method.into(), params });
+    }
+
+    fn comp(&self, c: CompositorCmd) {
+        let _ = self.0.comp.send(c);
+    }
+
+    pub fn mode(&self) -> Mode {
+        *self.0.mode_now.lock().unwrap()
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.0.cfg
+    }
+
+    async fn device(&self) -> Result<Arc<DeviceClient>, RpcError> {
+        match self.0.device.read().await.as_ref() {
+            Some(d) if d.is_alive() => Ok(d.clone()),
+            _ => Err(RpcError::NoDevice),
+        }
+    }
+
+    /// Queue an input event (API injection or HID source).
+    pub fn inject(&self, ev: InputEvent) {
+        let _ = self.0.input_tx.send(ev);
+    }
+
+    // ───────────────────────── supervision ─────────────────────────
+
+    /// Hot-plug supervisor: connect, serve, and reconnect forever.
+    pub async fn run(&self) {
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            match self.0.connector.connect().await {
+                Ok(stream) => match DeviceClient::connect(stream).await {
+                    Ok(client) => {
+                        backoff = Duration::from_millis(250);
+                        self.serve_device(client).await;
+                    }
+                    Err(e) => warn!(error = %e, "glasses found but handshake failed"),
+                },
+                Err(e) => debug!(error = %e, "no glasses yet"),
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    async fn serve_device(&self, client: Arc<DeviceClient>) {
+        let serial = client.info.serial.clone();
+        info!(%serial, fw = ?client.info.fw, panel = %client.info.panel_type, "glasses connected");
+        let mut sub = client.subscribe();
+        *self.0.device.write().await = Some(client.clone());
+        {
+            let mut st = self.0.state.lock().unwrap();
+            st.video = (Some(client.info.state.video_detected), 0, 0, 0);
+            st.video_setting = Some(client.info.state.video_setting);
+            st.ring_on_glasses = client.info.state.ring_connected;
+        }
+        self.0.router.lock().unwrap().glasses_ring_connected = client.info.state.ring_connected;
+
+        if let Err(e) = self.on_connected(&client).await {
+            warn!(error = %e, "post-connect setup failed");
+        }
+        self.emit("device_connected", json!({"serial": serial, "firmware": format!("{}.{}.{}", client.info.fw.0, client.info.fw.1, client.info.fw.2), "panel": client.info.panel_type}));
+
+        let ka = {
+            let (c, every) = (client.clone(), Duration::from_millis(self.0.cfg.device.keepalive_ms));
+            tokio::spawn(async move {
+                let mut n = 0u32;
+                loop {
+                    tokio::time::sleep(every).await;
+                    n = n.wrapping_add(1);
+                    match c.call(Request::Ping { nonce: n }).await {
+                        Ok(_) => {}
+                        Err(DeviceError::Disconnected) => break,
+                        Err(e) => warn!(error = %e, "keepalive failed"),
+                    }
+                }
+            })
+        };
+
+        loop {
+            match sub.recv().await {
+                Ok(DeviceMsg::Event(e)) => self.on_device_event(e).await,
+                Ok(DeviceMsg::Disconnected) | Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Lagged(n)) => warn!(dropped = n, "device events lagged"),
+            }
+        }
+        ka.abort();
+        *self.0.device.write().await = None;
+        self.0.anchor.store(false, Ordering::SeqCst);
+        if self.0.calib.lock().unwrap().take().is_some() {
+            self.comp(CompositorCmd::Calibration(None));
+        }
+        warn!(%serial, "glasses disconnected");
+        self.emit("device_disconnected", json!({"serial": serial}));
+    }
+
+    async fn on_connected(&self, c: &Arc<DeviceClient>) -> Result<(), RpcError> {
+        c.call(Request::HostClaim { lease_ms: self.0.cfg.device.lease_ms }).await?;
+        self.sync_calibration(c).await;
+        // Restore the mode we were in before an unplug, else enter the start mode.
+        let want = {
+            let m = self.0.modes.lock().await.current();
+            if m == Mode::Off { self.0.cfg.device.start_mode } else { m }
+        };
+        {
+            // The device came up in STANDALONE defaults: re-apply from scratch.
+            self.0.modes.lock().await.force(Mode::Off);
+            *self.0.mode_now.lock().unwrap() = Mode::Off;
+        }
+        if want != Mode::Off {
+            if let Err(e) = self.set_mode(want).await {
+                warn!(error = %e, "could not enter {want:?} after connect");
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_calibration(&self, c: &Arc<DeviceClient>) {
+        let serial = c.info.serial.clone();
+        let dev = match c.call(Request::GetCalibration).await {
+            Ok(ResponseBody::Calibration(d)) => *d,
+            other => return warn!(?other, "cannot read device calibration"),
+        };
+        let host = match self.0.store.load(&serial) {
+            Ok(h) => h,
+            Err(e) => {
+                warn!(error = %e, "host calibration unreadable; using device copy");
+                None
+            }
+        };
+        let current = match plan_sync(host.as_ref(), &dev) {
+            SyncAction::InSync => host.unwrap_or(dev),
+            SyncAction::PushToDevice => {
+                let h = host.expect("push implies host copy");
+                if c.call(Request::SetCalibration(h.clone())).await.is_ok() && c.call(Request::SaveCalibration).await.is_ok() {
+                    info!(generation = h.generation, "pushed calibration to device");
+                }
+                h
+            }
+            SyncAction::PullFromDevice => {
+                if let Err(e) = self.0.store.save(&serial, &dev) {
+                    warn!(error = %e, "could not mirror device calibration to host");
+                } else {
+                    info!(generation = dev.generation, "pulled calibration from device");
+                }
+                dev
+            }
+        };
+        *self.0.calib_cache.lock().unwrap() = current.clone();
+        self.comp(CompositorCmd::Offsets(current.offsets));
+    }
+
+    // ───────────────────────── device events ─────────────────────────
+
+    async fn on_device_event(&self, e: Event) {
+        match e {
+            Event::Ring { kind, .. } => self.inject(InputEvent { kind, source: Source::Glasses }),
+            Event::Button { action, .. } => {
+                if let Some(kind) = action.as_ring_kind() {
+                    self.inject(InputEvent { kind, source: Source::Glasses });
+                }
+            }
+            Event::Thermal { temp_c_x10, level, cap_permille } => {
+                self.0.state.lock().unwrap().thermal = if level == ThermalLevel::Clear { None } else { Some((level, cap_permille, temp_c_x10)) };
+                self.emit("thermal_warning", json!({"level": level, "temp_c": temp_c_x10 as f32 / 10.0, "brightness_cap_permille": cap_permille}));
+                if level != ThermalLevel::Clear {
+                    let now = self.now_ms();
+                    self.0.overlay.lock().unwrap().notify(format!("Thermal: brightness limited to {}%", cap_permille / 10), 6000, now);
+                    self.push_overlay();
+                }
+            }
+            Event::Fault { code, detail } => {
+                error!(code, detail, "device fault");
+                self.emit("fault", json!({"code": code, "detail": detail}));
+            }
+            Event::VideoFormatChanged { detected, width, height, hz } => {
+                self.0.state.lock().unwrap().video = (Some(detected), width, height, hz);
+                self.emit("video_format_changed", json!({"format": detected, "width": width, "height": height, "hz": hz}));
+                // AUTO follows the source: keep the OS mode and compositor output in step.
+                let auto = self.0.state.lock().unwrap().video_setting == Some(VideoFormat::Auto);
+                if auto && self.mode() != Mode::Off {
+                    self.apply_display().await;
+                }
+            }
+            Event::ImuSample(s) => self.on_imu(s),
+        }
+    }
+
+    /// Feed an orientation sample from any source (CDC event in the simulator, HID on hardware).
+    pub fn feed_imu(&self, s: ImuSample) {
+        self.on_imu(s)
+    }
+
+    fn on_imu(&self, s: ImuSample) {
+        if !self.0.anchor.load(Ordering::Relaxed) {
+            return;
+        }
+        let t0 = Instant::now();
+        let t = self.0.start.elapsed().as_secs_f32();
+        let q = self.0.imu.lock().unwrap().push(s.quat(), t);
+        self.comp(CompositorCmd::Orientation(q));
+        let us = t0.elapsed().as_micros();
+        if us > 1000 {
+            warn!(us, "orientation processing slow (budget: part of 8 ms)");
+        }
+    }
+
+    // ───────────────────────── mode switching ─────────────────────────
+
+    /// Switch mode: planned by the state machine, executed with a 2 s budget,
+    /// rolled back to the previous bundle on failure.
+    pub async fn set_mode(&self, target: Mode) -> Result<Mode, RpcError> {
+        let dev = self.device().await?;
+        let mut mm = self.0.modes.lock().await;
+        let t = mm.begin(target)?;
+        if t.steps.is_empty() {
+            return Ok(mm.current());
+        }
+        let started = Instant::now();
+        let run = tokio::time::timeout(SWITCH_BUDGET, async {
+            for s in &t.steps {
+                self.exec_step(&dev, s).await?;
+            }
+            Ok::<(), RpcError>(())
+        })
+        .await;
+        let result = match run {
+            Ok(r) => r,
+            Err(_) => Err(RpcError::App(format!("mode switch exceeded {} ms", SWITCH_BUDGET.as_millis()))),
+        };
+        if let Err(e) = result {
+            warn!(error = %e, from = ?t.from, to = ?t.to, "mode switch failed; rolling back");
+            let _ = tokio::time::timeout(SWITCH_BUDGET, async {
+                for s in &mm.steps_for(t.from) {
+                    let _ = self.exec_step(&dev, s).await;
+                }
+            })
+            .await;
+            return Err(e);
+        }
+        let prev = mm.current();
+        mm.commit(&t);
+        *self.0.mode_now.lock().unwrap() = target;
+        self.0.anchor.store(false, Ordering::SeqCst);
+        info!(from = ?prev, to = ?target, ms = started.elapsed().as_millis() as u64, "mode switched");
+        self.emit("mode_changed", json!({"mode": target, "previous": prev}));
+        Ok(target)
+    }
+
+    /// Reverse the last mode switch.
+    pub async fn revert_mode(&self) -> Result<Mode, RpcError> {
+        let t = self.0.modes.lock().await.revert()?;
+        self.set_mode(t.to).await
+    }
+
+    async fn exec_step(&self, dev: &Arc<DeviceClient>, s: &Step) -> Result<(), RpcError> {
+        match s {
+            Step::PanelPower(on) => {
+                dev.call(Request::SetPanelPower(*on)).await?;
+            }
+            Step::DeviceMode(m) => {
+                dev.call(Request::SetMode(*m)).await?;
+            }
+            Step::VideoFormat(f) => {
+                dev.call(Request::SetVideoFormat(*f)).await?;
+                self.0.state.lock().unwrap().video_setting = Some(*f);
+            }
+            Step::Refresh(hz) => {
+                self.0.state.lock().unwrap().refresh_hz = *hz;
+                let _ = dev.call(Request::SetRefreshHint(*hz)).await?; // `accepted = false` is advisory
+                self.apply_display().await;
+            }
+            Step::Dimming(v) => {
+                dev.call(Request::SetDimming(*v)).await?;
+            }
+            Step::Brightness(v) => {
+                dev.call(Request::SetBrightness(*v)).await?;
+            }
+            Step::Renderer(r) => self.comp(CompositorCmd::Renderer(*r)),
+            Step::Imu(on) => {
+                dev.call(Request::ImuEnable { enable: *on, rate_hz: 0 }).await?;
+                if *on {
+                    self.0.imu.lock().unwrap().recentre();
+                }
+            }
+            Step::Audio(p) => self.0.audio.set_profile(*p),
+        }
+        Ok(())
+    }
+
+    /// Whether the bridge output is currently side-by-side.
+    fn output_sbs(&self) -> bool {
+        let st = self.0.state.lock().unwrap();
+        match st.video_setting {
+            Some(VideoFormat::Sbs) => true,
+            Some(VideoFormat::TwoD) => false,
+            _ => st.video.0 == Some(Detected::Sbs),
+        }
+    }
+
+    /// Set the OS display mode and tell the compositor which layout to output.
+    async fn apply_display(&self) {
+        let (hz, panel) = {
+            let st = self.0.state.lock().unwrap();
+            (st.refresh_hz as u32, ())
+        };
+        let _ = panel;
+        let (pw, ph) = match self.0.device.read().await.as_ref() {
+            Some(d) => (d.info.panel_w as u32, d.info.panel_h as u32),
+            None => return,
+        };
+        let sbs = self.output_sbs();
+        let mode = mode_for(sbs, pw, ph, hz);
+        let disp = self.0.display.clone();
+        let m2 = mode.clone();
+        let res = tokio::task::spawn_blocking(move || disp.set_mode(&m2)).await;
+        let warning = match res {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => {
+                warn!(error = %e, ?mode, "display mode not applied");
+                Some(e.to_string())
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        self.0.state.lock().unwrap().display_warning = warning;
+        self.comp(CompositorCmd::OutputSbs(sbs));
+    }
+
+    // ───────────────────────── simple device setters ─────────────────────────
+
+    pub async fn set_dimming(&self, permille: u16) -> Result<u16, RpcError> {
+        let d = self.device().await?;
+        match d.call(Request::SetDimming(permille)).await? {
+            ResponseBody::Applied(v) => Ok(v),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    pub async fn set_brightness(&self, permille: u16) -> Result<u16, RpcError> {
+        let d = self.device().await?;
+        match d.call(Request::SetBrightness(permille)).await? {
+            ResponseBody::Applied(v) => Ok(v),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    pub async fn set_video_format(&self, f: VideoFormat) -> Result<(), RpcError> {
+        let d = self.device().await?;
+        d.call(Request::SetVideoFormat(f)).await?;
+        self.0.state.lock().unwrap().video_setting = Some(f);
+        self.apply_display().await;
+        Ok(())
+    }
+
+    pub async fn recentre(&self) -> Result<(), RpcError> {
+        let d = self.device().await?;
+        self.0.imu.lock().unwrap().recentre();
+        d.call(Request::ImuRecentre).await?;
+        self.comp(CompositorCmd::Recentre);
+        Ok(())
+    }
+
+    /// Toggle the 3DoF anchor (GAME only). Default path stays at 0 ms added latency.
+    pub async fn set_anchor(&self, on: bool) -> Result<(), RpcError> {
+        if self.mode() != Mode::Game {
+            return Err(RpcError::App("the 3DoF anchor is only available in GAME mode".into()));
+        }
+        let d = self.device().await?;
+        d.call(Request::ImuEnable { enable: on, rate_hz: 0 }).await?;
+        if on {
+            self.0.imu.lock().unwrap().recentre();
+        }
+        self.0.anchor.store(on, Ordering::SeqCst);
+        self.comp(CompositorCmd::Renderer(if on { RendererPath::Anchored } else { RendererPath::Passthrough }));
+        Ok(())
+    }
+
+    // ───────────────────────── overlay ─────────────────────────
+
+    fn push_overlay(&self) {
+        let o = self.0.overlay.lock().unwrap();
+        let snap = OverlaySnapshot { cards: o.cards().to_vec(), toasts: o.toasts().cloned().collect(), focus: o.focused().map(|c| c.id.clone()) };
+        drop(o);
+        self.comp(CompositorCmd::Overlay(snap));
+    }
+
+    fn note_latency(&self, t0: Instant, what: &str) {
+        let us = t0.elapsed().as_micros();
+        self.0.last_overlay_latency_us.store(us as u64, Ordering::Relaxed);
+        if us / 1000 >= CARD_BUDGET_MS {
+            warn!(us, what, "overlay update exceeded 50 ms budget");
+        }
+    }
+
+    pub fn show_card(&self, id: Option<String>, title: String, body: String, image: Option<String>, ttl: Option<u64>) -> Result<String, RpcError> {
+        let t0 = Instant::now();
+        let id = self.0.overlay.lock().unwrap().show_card(id, title, body, image, ttl, self.now_ms())?;
+        self.push_overlay();
+        self.note_latency(t0, "show_card");
+        Ok(id)
+    }
+
+    pub fn update_card(&self, id: &str, p: CardPatch) -> Result<(), RpcError> {
+        let t0 = Instant::now();
+        self.0.overlay.lock().unwrap().update_card(id, p, self.now_ms())?;
+        self.push_overlay();
+        self.note_latency(t0, "update_card");
+        Ok(())
+    }
+
+    pub fn dismiss_card(&self, id: &str) -> Result<(), RpcError> {
+        self.0.overlay.lock().unwrap().dismiss_card(id)?;
+        self.push_overlay();
+        self.emit("card_dismissed", json!({"id": id}));
+        Ok(())
+    }
+
+    pub fn notify(&self, text: String, ttl_ms: u64) -> String {
+        let t0 = Instant::now();
+        let id = self.0.overlay.lock().unwrap().notify(text, ttl_ms, self.now_ms());
+        self.push_overlay();
+        self.note_latency(t0, "notify");
+        id
+    }
+
+    pub fn clear_overlay(&self) {
+        self.0.overlay.lock().unwrap().clear();
+        self.push_overlay();
+    }
+
+    pub fn set_work_layout(&self, l: WorkLayout) -> Result<(), RpcError> {
+        l.validate().map_err(|e| RpcError::Params(e.to_string()))?;
+        *self.0.layout.lock().unwrap() = l.clone();
+        *self.0.focus_monitor.lock().unwrap() = 0;
+        self.comp(CompositorCmd::Layout(l));
+        Ok(())
+    }
+
+    fn spawn_overlay_expiry(&self) {
+        let d = self.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                iv.tick().await;
+                let changed = d.0.overlay.lock().unwrap().expire(d.now_ms());
+                if changed {
+                    d.push_overlay();
+                }
+            }
+        });
+    }
+
+    // ───────────────────────── input ─────────────────────────
+
+    fn spawn_input_loop(&self, mut rx: mpsc::UnboundedReceiver<InputEvent>) {
+        let d = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                d.handle_input(ev).await;
+            }
+        });
+    }
+
+    async fn handle_input(&self, ev: InputEvent) {
+        let now = self.now_ms();
+        if !self.0.router.lock().unwrap().accept(&ev, now) {
+            debug!(?ev, "duplicate input dropped");
+            return;
+        }
+        // Calibration captures the ring while active.
+        if self.calibration_input(ev.kind).await {
+            return;
+        }
+        let action = self.0.mapping.action(self.mode(), ev.kind);
+        self.emit("ring_event", json!({"kind": ev.kind, "source": ev.source, "action": action, "mode": self.mode()}));
+        if let Err(e) = self.perform(action).await {
+            warn!(error = %e, ?action, "input action failed");
+        }
+    }
+
+    async fn perform(&self, a: Action) -> Result<(), RpcError> {
+        match a {
+            Action::None => {}
+            Action::ToggleMode => {
+                let to = match self.mode() {
+                    Mode::Off | Mode::Game => Mode::Work,
+                    Mode::Work => Mode::Game,
+                };
+                self.set_mode(to).await?;
+            }
+            Action::SelectDismiss => {
+                let id = self.0.overlay.lock().unwrap().dismiss_focused();
+                if let Some(id) = id {
+                    self.push_overlay();
+                    self.emit("card_dismissed", json!({"id": id}));
+                }
+            }
+            Action::Next | Action::Previous => {
+                let fwd = a == Action::Next;
+                let moved = {
+                    let mut o = self.0.overlay.lock().unwrap();
+                    if fwd { o.focus_next() } else { o.focus_prev() }
+                };
+                if moved {
+                    self.push_overlay();
+                } else {
+                    let n = self.0.layout.lock().unwrap().monitors.len() as i32;
+                    let mut f = self.0.focus_monitor.lock().unwrap();
+                    *f = (*f + if fwd { 1 } else { n - 1 }) % n.max(1);
+                    let v = *f;
+                    drop(f);
+                    self.comp(CompositorCmd::FocusMonitor(v));
+                }
+            }
+            Action::SummonAssistant => self.emit("assistant_summoned", json!({})),
+            Action::Recentre => self.recentre().await?,
+        }
+        Ok(())
+    }
+
+    // ───────────────────────── calibration ─────────────────────────
+
+    fn calib_view(s: &CalibSession) -> CalibView {
+        CalibView { offsets: s.working.clone(), eye: s.eye, vertical_axis: s.vertical_axis, vertical_ok: s.vertical_ok() }
+    }
+
+    pub async fn start_calibration(&self) -> Result<Value, RpcError> {
+        if self.mode() == Mode::Off {
+            return Err(RpcError::App("enter WORK mode before calibrating".into()));
+        }
+        let start = self.0.calib_cache.lock().unwrap().offsets.clone();
+        let s = CalibSession::new(start);
+        self.comp(CompositorCmd::Calibration(Some(Self::calib_view(&s))));
+        *self.0.calib.lock().unwrap() = Some(s);
+        Ok(json!({"status": "started"}))
+    }
+
+    pub async fn calibration_nudge(&self, eye: Eye, dx: i16, dy: i16) -> Result<EyeOffsets, RpcError> {
+        let (view, off) = {
+            let mut g = self.0.calib.lock().unwrap();
+            let s = g.as_mut().ok_or_else(|| RpcError::App("no calibration in progress".into()))?;
+            s.nudge(eye, dx, dy);
+            (Self::calib_view(s), s.working.clone())
+        };
+        self.live_offsets(off.clone(), view).await;
+        Ok(off)
+    }
+
+    async fn live_offsets(&self, off: EyeOffsets, view: CalibView) {
+        if let Ok(d) = self.device().await {
+            let _ = d.call(Request::SetEyeOffsets(off.clone())).await;
+        }
+        self.comp(CompositorCmd::Offsets(off));
+        self.comp(CompositorCmd::Calibration(Some(view)));
+    }
+
+    /// True when the event was consumed by an active calibration session.
+    async fn calibration_input(&self, kind: RingKind) -> bool {
+        let (view, off, finish) = {
+            let mut g = self.0.calib.lock().unwrap();
+            let Some(s) = g.as_mut() else { return false };
+            let mut finish = false;
+            match kind {
+                RingKind::SwipeNext => s.ring_nudge(1),
+                RingKind::SwipePrev => s.ring_nudge(-1),
+                RingKind::Tap => s.toggle_axis(),
+                RingKind::DoubleTap => s.switch_eye(),
+                RingKind::LongPress => finish = true,
+            }
+            (Self::calib_view(s), s.working.clone(), finish)
+        };
+        if finish {
+            if let Err(e) = self.finish_calibration(true).await {
+                warn!(error = %e, "saving calibration failed");
+            }
+        } else {
+            self.live_offsets(off, view).await;
+        }
+        true
+    }
+
+    pub async fn finish_calibration(&self, save: bool) -> Result<Value, RpcError> {
+        let s = self.0.calib.lock().unwrap().take().ok_or_else(|| RpcError::App("no calibration in progress".into()))?;
+        self.comp(CompositorCmd::Calibration(None));
+        let d = self.device().await?;
+        if !save {
+            let off = s.cancel();
+            d.call(Request::SetEyeOffsets(off.clone())).await?;
+            self.comp(CompositorCmd::Offsets(off));
+            return Ok(json!({"saved": false}));
+        }
+        let base = self.0.calib_cache.lock().unwrap().clone();
+        let dev_gen = match d.call(Request::GetCalibration).await? {
+            ResponseBody::Calibration(c) => c.generation,
+            _ => 0,
+        };
+        let c = s.finish(&base, dev_gen);
+        d.call(Request::SetCalibration(c.clone())).await?;
+        d.call(Request::SaveCalibration).await?;
+        // read back what the device actually stored, mirror that
+        let stored = match d.call(Request::GetCalibration).await? {
+            ResponseBody::Calibration(c) => *c,
+            _ => c,
+        };
+        self.0.store.save(&d.info.serial, &stored).map_err(|e| RpcError::App(e.to_string()))?;
+        *self.0.calib_cache.lock().unwrap() = stored.clone();
+        self.comp(CompositorCmd::Offsets(stored.offsets.clone()));
+        Ok(json!({"saved": true, "generation": stored.generation, "vertical_error_px": stored.offsets.vertical_error()}))
+    }
+
+    // ───────────────────────── status ─────────────────────────
+
+    pub async fn status(&self) -> Value {
+        let dev = self.0.device.read().await.clone().filter(|d| d.is_alive());
+        let st = self.0.state.lock().unwrap();
+        let (cards, toasts) = {
+            let o = self.0.overlay.lock().unwrap();
+            (o.cards().len(), o.toasts().count())
+        };
+        let cal = self.0.calib_cache.lock().unwrap().clone();
+        json!({
+            "mode": self.mode(),
+            "connected": dev.is_some(),
+            "device": dev.as_ref().map(|d| json!({
+                "serial": d.info.serial, "firmware": format!("{}.{}.{}", d.info.fw.0, d.info.fw.1, d.info.fw.2),
+                "panel": d.info.panel_type, "panel_w": d.info.panel_w, "panel_h": d.info.panel_h,
+            })),
+            "video": {"detected": st.video.0, "width": st.video.1, "height": st.video.2, "hz": st.video.3, "setting": st.video_setting, "output_sbs": drop_lock_sbs(&st)},
+            "refresh_hz": st.refresh_hz,
+            "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
+            "display_warning": st.display_warning,
+            "anchor": self.0.anchor.load(Ordering::SeqCst),
+            "overlay": {"cards": cards, "toasts": toasts},
+            "calibration": {"valid": cal.valid, "generation": cal.generation, "offsets": cal.offsets, "in_progress": self.0.calib.lock().unwrap().is_some()},
+            "last_overlay_latency_us": self.0.last_overlay_latency_us.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Fresh status poll straight from the device (state may have been changed by
+    /// a button press in STANDALONE or thermal policy).
+    pub async fn device_info(&self) -> Result<DeviceInfo, RpcError> {
+        match self.device().await?.call(Request::GetInfo).await? {
+            ResponseBody::Info(i) => Ok(*i),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+}
+
+fn drop_lock_sbs(st: &State) -> bool {
+    match st.video_setting {
+        Some(VideoFormat::Sbs) => true,
+        Some(VideoFormat::TwoD) => false,
+        _ => st.video.0 == Some(Detected::Sbs),
+    }
+}

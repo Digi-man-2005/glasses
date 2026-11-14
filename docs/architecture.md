@@ -1,0 +1,81 @@
+# Architecture (draft v1, for approval)
+
+## 1. System overview
+
+One device, two modes, two setups.
+
+```
+ HOSTED                                         STANDALONE
+ ┌──────────────┐  DP Alt Mode video            ┌────────┐ HDMI ┌──────────┐ USB-C
+ │ Mac/Win/Linux│──────────────┐                │ Console│─────▶│ powered  │───────┐
+ │  glassesd    │  USB2 (CDC,  │                └────────┘      │ dock     │       │
+ │  compositor  │  HID, audio) │                                └──────────┘       │
+ │  assistant   │──────────┐   │                                                   │
+ └──────────────┘          ▼   ▼                                                   ▼
+                        ┌─────────────────────────────────────────────────────────────┐
+   ring ──BLE──────────▶│ glasses: USB hub → ESP32-S3 (CDC, HID IMU, BLE) + USB audio │
+                        │ display bridge (2D→dup / SBS) → 2 micro-OLED, EC dimming    │
+                        └─────────────────────────────────────────────────────────────┘
+```
+
+The glasses have no application CPU. All apps, rendering, capture and the AI assistant run on the host.
+The ESP32-S3 is a control plane only; video never passes through it.
+
+## 2. Components and ownership
+
+| Component | Language | Responsibility |
+|---|---|---|
+| `/firmware` | C, ESP-IDF, TinyUSB, NimBLE | USB composite (CDC control + HID IMU), BLE ring + settings GATT, protocol, ownership lease, STANDALONE behaviour, thermal policy, calibration flash. Hardware behind `PanelDriver`, `BridgeDriver`, `DimmingDriver`, `ImuDriver` (+temp, store), each with a stub; `TODO(datasheet)` markers, no invented register values. |
+| `/protocol` | Rust crate + markdown | `spec.md` (normative), `vectors.json` (byte-level vectors for every codec). |
+| `/host/core` (`glassesd`) | Rust, tokio | Device supervision, mode manager, input mapping, calibration store, IMU pipeline, overlay model, JSON-RPC API. |
+| `/host/compositor` | Rust, wgpu, winit | Consumes `CompositorCmd` stream from the daemon; SBS renderer, capture, overlay drawing, anchor reprojection. Not started. |
+| `/host/cli` (`glassesctl`) | Rust | Thin API client. |
+| `/sim` | Rust | Mock device speaking the real byte stream over TCP, plus console (ring, thermal, video source). Preview window comes with the compositor (M2). |
+| `/sdk/python`, `/sdk/ts` | Python, TS | API clients and examples. Not started. |
+
+## 3. Key design decisions
+
+1. **The daemon never sits in the game video path.** In GAME the default renderer path is `Passthrough`: the game renders to the glasses' display directly (0 ms added). The compositor only runs for WORK, for the optional 3DoF anchor (capture + reproject, <8 ms budget, measured and logged), and for on-demand overlays.
+2. **Video format is a bridge setting, display mode is an OS setting.** `SET_VIDEO_FORMAT` (auto/2D/SBS) configures the bridge. The OS mode (3840x1080 or 1920x1080 etc.) is set by a `DisplayController` backend using only modes the EDID advertises (CoreGraphics / DisplayConfig / DRM-KMS, behind a trait; none implemented yet, only a stub and a test fake). In AUTO the daemon follows `VIDEO_FORMAT_CHANGED`.
+3. **Ownership lease.** `HOST_CLAIM(lease_ms)` plus `PING` keepalives (defaults: 500 ms keepalive, 2 s lease). While leased the firmware forwards ring/button events and never acts. When the lease lapses (daemon crash, unplug, suspend) the firmware drops to STANDALONE (GAME defaults, remembered dimming, auto video) and acts itself. A lease cannot be "half held", so one event is acted on by exactly one side. Host side also de-duplicates the same gesture arriving from two sources (glasses-forwarded vs ring-as-HID) inside 60 ms and ignores the HID path while the ring is paired to the glasses.
+4. **Mode manager is pure.** `begin(target)` returns an ordered step plan; the executor runs it under a 2 s budget; failure rolls back to the previous bundle; state commits only on success. Transitions: OFF→WORK, WORK↔GAME, any→OFF. Bundles (refresh, dimming, brightness, video format, renderer, IMU, audio) are TOML-overridable per key.
+5. **Hot-plug.** A supervisor loop (`Connector` trait) connects, handshakes (`GET_INFO`, version check), claims, syncs calibration, re-applies the mode that was active before an unplug, and reconnects with backoff. Calls while unplugged fail with a clear error.
+6. **Calibration is per device serial.** Offsets and dimming curve live in firmware flash (A/B sectors, generation, CRC-32) and mirror to `<config>/glasses/calibration/<serial>.json`. On connect the higher generation wins in either direction. Offsets are applied to everything the compositor draws; STANDALONE keeps them because the bridge/firmware holds them.
+7. **IMU is GAME-only and opt-in.** Sensor stays off in the default game path. Pipeline: mount rotation → host recentre (authoritative) → one-euro filter (hemisphere-safe) → slow stillness yaw creep (gyro-only sensor, no magnetometer, so yaw drifts; creep toward current gaze only when still and within a window). Orientation arrives over HID (200 Hz); the simulator uses an event instead.
+8. **Local API is a trust boundary.** WebSocket on 127.0.0.1, token auth (0600 file), connections carrying an `Origin` header are refused (blocks hijacking from web pages), 4 MiB message cap, no telemetry, no outbound network, cards carry inline base64 images only (the daemon never fetches URLs).
+9. **Platform code behind traits**: `DisplayController`, `AudioController`, `Connector`, `InputSource`; the capture backends will follow the same pattern in M3.
+
+## 4. Data flow
+
+```
+ring ─BLE─▶ firmware ─HOSTED: RING_EVENT (CDC)─▶ glassesd ─▶ InputRouter(dedupe) ─▶ Mapping ─▶ Action
+                      └STANDALONE: acts itself                     ▲                                 │
+ring-as-HID ─▶ HidRingSource ──────────────────────────────────────┘      API inject_input ─────────┘
+assistant ─WS JSON-RPC─▶ glassesd ─▶ OverlayState ─▶ CompositorCmd::Overlay ─▶ compositor ─▶ SBS frame ─▶ display
+```
+
+Compositor interface (`CompositorCmd`): Renderer path, Offsets, Overlay snapshot, Layout, Orientation, Recentre, FocusMonitor, Calibration pattern, OutputSbs.
+
+## 5. Latency budgets and how they're verified
+
+| Budget | Mechanism | Verified by |
+|---|---|---|
+| GAME default adds 0 ms | compositor out of the path | by construction; document |
+| Anchored < 8 ms | capture→reproject→present timestamps | frame-time log in compositor (M4); needs real hardware for end-to-end |
+| Card update < 50 ms | daemon time from API receive to `CompositorCmd` push is measured and warned on | integration test (daemon side only; render time is M3) |
+| Mode switch < 2 s | executor timeout + rollback | integration test against simulator (real display/bridge timing needs hardware) |
+| STANDALONE ready < 3 s | firmware boot defaults, no host wait | hardware only |
+
+## 6. Testing strategy
+
+- Unit: protocol codecs and vectors, mode state machine, input mapping and dedupe, calibration maths and store, IMU filter, overlay model, config.
+- Firmware core in portable C (framing, calibration, ownership/standalone policy, thermal) compiled and run on the host against the same `vectors.json`; ESP-IDF glue (TinyUSB, NimBLE, drivers) can only be verified on hardware.
+- Integration: `glassesd` + simulator over TCP (hot-plug, ownership, mode switch, calibration sync both directions, API auth and methods). CI runs these with no hardware.
+
+## 7. Known limits and risks
+
+- USB CDC (`serialport`) and HID orientation (`hidapi`) are implemented behind the `hardware` cargo feature and the `Connector` trait, but have never run against a real device. Ring-as-HID is still a stub because the ring's HID format is unspecified (`RING_CONNECTION`).
+- macOS exposes only EDID-advertised modes; if the production panel's EDID omits a needed refresh, the host cannot force it.
+- BNO086 game rotation vector has no yaw reference: drift correction can only hide drift, not remove it.
+- HDCP is handled by dock and bridge hardware; some console content will blank without HDCP-capable hardware. Documented, not solved in software.
+- Dimming/brightness/refresh behaviour on the real panel and bridge is unknown until the datasheets are wired in.

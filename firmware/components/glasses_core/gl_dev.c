@@ -1,0 +1,296 @@
+#include "gl_dev.h"
+#include <string.h>
+
+static const uint16_t DIM_STEPS[4] = {0, 333, 666, 1000};
+#define BRIGHTNESS_STEP 100
+#define MIN_CAP 200
+
+static void w16(uint8_t **p, uint16_t v) { *(*p)++ = (uint8_t)v; *(*p)++ = (uint8_t)(v >> 8); }
+static void w32(uint8_t **p, uint32_t v) { w16(p, (uint16_t)v); w16(p, (uint16_t)(v >> 16)); }
+static void wstr(uint8_t **p, const char *s) {
+    size_t n = strlen(s);
+    if (n > 255) n = 255;
+    *(*p)++ = (uint8_t)n;
+    memcpy(*p, s, n);
+    *p += n;
+}
+static uint16_t r16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+uint16_t gl_dev_applied_brightness(const gl_dev_t *d) { return d->brightness_req < d->cap_permille ? d->brightness_req : d->cap_permille; }
+
+static void push_brightness(gl_dev_t *d) { d->drv.panel.set_brightness(d->drv.panel.ctx, gl_dev_applied_brightness(d)); }
+
+static void push_dimming(gl_dev_t *d) {
+    d->drv.dimming.set_level(d->drv.dimming.ctx, gl_calib_dim_output(&d->ram_calib, d->dimming));
+}
+
+static void set_dimming(gl_dev_t *d, uint16_t v) {
+    d->dimming = v > 1000 ? 1000 : v;
+    if (d->mode == GL_MODE_GAME) {
+        d->persisted_dimming = d->dimming; /* standalone remembers GAME-mode dimming only */
+        if (d->drv.store.save_dimming) d->drv.store.save_dimming(d->drv.store.ctx, d->dimming);
+    }
+    push_dimming(d);
+}
+
+void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *emit_ctx, uint32_t now_ms) {
+    memset(d, 0, sizeof *d);
+    d->drv = *drv;
+    d->emit = emit;
+    d->emit_ctx = emit_ctx;
+    strcpy(d->serial, "GL-UNSET");
+    strcpy(d->panel_type, "STUB");
+    d->fw[1] = 1;
+    d->panel_w = 1920;
+    d->panel_h = 1080;
+    d->caps = 0x7F;
+    d->mode = GL_MODE_GAME; /* STANDALONE default */
+    d->brightness_req = 800;
+    d->imu_rate = 200;
+    d->panel_on = true;
+    d->temp_x10 = 300;
+    d->video_detected = 1;
+    d->cap_permille = 1000;
+    d->thermal_limit_x10 = 450;
+    d->thermal_hysteresis_x10 = 30;
+    d->thermal_step_ms = 5000;
+    d->start_ms = now_ms;
+    static const uint8_t def_map[GL_RING_KINDS] = {GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_SLEEP_WAKE, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN};
+    memcpy(d->mapping, def_map, sizeof def_map);
+    gl_calib_defaults(&d->ram_calib);
+    if (d->drv.store.load_calib && d->drv.store.load_calib(d->drv.store.ctx, &d->flash_calib) == 0) d->ram_calib = d->flash_calib;
+    else gl_calib_defaults(&d->flash_calib);
+    if (d->drv.store.load_dimming) d->drv.store.load_dimming(d->drv.store.ctx, &d->persisted_dimming);
+    d->dimming = d->persisted_dimming;
+    push_dimming(d);
+    push_brightness(d);
+}
+
+static void release_host(gl_dev_t *d) {
+    bool was = d->host_owned;
+    d->host_owned = false;
+    d->lease_ms = 0;
+    if (!was) return;
+    /* back to STANDALONE: GAME defaults, remembered dimming, auto video */
+    d->mode = GL_MODE_GAME;
+    d->dimming = d->persisted_dimming;
+    d->video_setting = GL_VF_AUTO;
+    d->drv.bridge.set_video_format(d->drv.bridge.ctx, GL_VF_AUTO);
+    if (d->imu_enabled) d->drv.imu.enable(d->drv.imu.ctx, false, 0);
+    d->imu_enabled = false;
+    d->panel_on = true;
+    d->drv.panel.set_power(d->drv.panel.ctx, true);
+    push_dimming(d);
+}
+
+static uint8_t effective_format(const gl_dev_t *d) { return d->video_setting == GL_VF_AUTO ? d->video_detected : d->video_setting; }
+
+static void apply_local(gl_dev_t *d, uint8_t action) {
+    switch (action) {
+    case GL_ACT_CYCLE_DIMMING: {
+        uint16_t next = DIM_STEPS[0];
+        for (int i = 0; i < 4; i++) if (DIM_STEPS[i] > d->dimming) { next = DIM_STEPS[i]; break; }
+        set_dimming(d, next);
+        break;
+    }
+    case GL_ACT_TOGGLE_VIDEO:
+        d->video_setting = effective_format(d) == 2 ? GL_VF_2D : GL_VF_SBS;
+        d->drv.bridge.set_video_format(d->drv.bridge.ctx, d->video_setting);
+        break;
+    case GL_ACT_BRIGHTNESS_UP:
+    case GL_ACT_BRIGHTNESS_DOWN: {
+        int v = (int)d->brightness_req + (action == GL_ACT_BRIGHTNESS_UP ? BRIGHTNESS_STEP : -BRIGHTNESS_STEP);
+        d->brightness_req = (uint16_t)(v < 0 ? 0 : v > 1000 ? 1000 : v);
+        push_brightness(d);
+        break;
+    }
+    case GL_ACT_SLEEP_WAKE:
+        d->panel_on = !d->panel_on;
+        d->drv.panel.set_power(d->drv.panel.ctx, d->panel_on);
+        break;
+    default: break;
+    }
+}
+
+void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
+    if (kind >= GL_RING_KINDS) return;
+    if (d->host_owned) { /* HOSTED: forward, never act */
+        uint8_t p[5], *q = p;
+        *q++ = kind;
+        w32(&q, now);
+        d->emit(d->emit_ctx, GL_EV_RING, p, sizeof p);
+        return;
+    }
+    apply_local(d, d->mapping[kind]);
+}
+
+void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {
+    if (d->host_owned) {
+        uint8_t p[5], *q = p;
+        *q++ = action;
+        w32(&q, now);
+        d->emit(d->emit_ctx, GL_EV_BUTTON, p, sizeof p);
+        return;
+    }
+    switch (action) {
+    case GL_BTN_CLICK: gl_dev_ring_input(d, now, GL_RING_TAP); break;
+    case GL_BTN_DOUBLE: gl_dev_ring_input(d, now, GL_RING_DOUBLE); break;
+    case GL_BTN_LONG: gl_dev_ring_input(d, now, GL_RING_LONG); break;
+    default: break;
+    }
+}
+
+void gl_dev_video_changed(gl_dev_t *d, uint8_t detected, uint16_t w, uint16_t h, uint16_t hz) {
+    d->video_detected = detected;
+    uint8_t p[7], *q = p;
+    *q++ = detected;
+    w16(&q, w); w16(&q, h); w16(&q, hz);
+    d->emit(d->emit_ctx, GL_EV_VIDEO_FORMAT, p, sizeof p);
+}
+
+void gl_dev_tick(gl_dev_t *d, uint32_t now) {
+    if (d->host_owned && (int32_t)(now - d->lease_expires) >= 0) release_host(d);
+    if (d->drv.temp.read_temp_x10) {
+        int16_t t;
+        if (d->drv.temp.read_temp_x10(d->drv.temp.ctx, &t) == 0) d->temp_x10 = t;
+    }
+    bool over = d->temp_x10 != GL_TEMP_UNAVAILABLE && d->temp_x10 > d->thermal_limit_x10;
+    bool due = !d->thermal_stepped || (now - d->last_thermal_step) >= d->thermal_step_ms;
+    uint8_t p[5], *q = p;
+    if (over && due && d->cap_permille > MIN_CAP) {
+        int c = (int)d->cap_permille - BRIGHTNESS_STEP;
+        d->cap_permille = (uint16_t)(c < MIN_CAP ? MIN_CAP : c);
+        d->last_thermal_step = now;
+        d->thermal_stepped = true;
+        push_brightness(d);
+        w16(&q, (uint16_t)d->temp_x10);
+        *q++ = d->cap_permille <= 300 ? GL_TH_CRITICAL : GL_TH_REDUCED;
+        w16(&q, d->cap_permille);
+        d->emit(d->emit_ctx, GL_EV_THERMAL, p, sizeof p);
+    } else if (!over && d->cap_permille < 1000 && d->temp_x10 <= d->thermal_limit_x10 - d->thermal_hysteresis_x10) {
+        d->cap_permille = 1000;
+        d->thermal_stepped = false;
+        push_brightness(d);
+        w16(&q, (uint16_t)d->temp_x10);
+        *q++ = GL_TH_CLEAR;
+        w16(&q, 1000);
+        d->emit(d->emit_ctx, GL_EV_THERMAL, p, sizeof p);
+    }
+}
+
+static size_t enc_info(const gl_dev_t *d, uint32_t now, uint8_t *o) {
+    uint8_t *p = o;
+    *p++ = GL_PROTO_VERSION;
+    *p++ = d->fw[0]; *p++ = d->fw[1]; *p++ = d->fw[2];
+    wstr(&p, d->serial);
+    *p++ = d->hw_revision;
+    wstr(&p, d->panel_type);
+    w16(&p, d->panel_w); w16(&p, d->panel_h);
+    w32(&p, d->caps);
+    *p++ = d->mode;
+    w16(&p, gl_dev_applied_brightness(d));
+    w16(&p, d->dimming);
+    *p++ = d->panel_on;
+    *p++ = d->imu_enabled;
+    w16(&p, (uint16_t)d->temp_x10);
+    *p++ = d->video_setting;
+    *p++ = d->video_detected;
+    *p++ = d->host_owned;
+    *p++ = d->ring_connected;
+    w32(&p, d->rx_bad_frames);
+    w32(&p, now - d->start_ms);
+    *p++ = d->reset_reason;
+    return (size_t)(p - o);
+}
+
+void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *resp, size_t *resp_len) {
+    uint8_t *p = resp + 1;
+    uint8_t st = GL_ST_OK;
+    const uint8_t *a = req->payload;
+    size_t n = req->len;
+#define LEN(k) do { if (n != (k)) { st = GL_ST_BAD_LENGTH; goto done; } } while (0)
+    switch (req->msg) {
+    case GL_MSG_GET_INFO: LEN(0); p += enc_info(d, now, p); break;
+    case GL_MSG_PING:
+        LEN(4);
+        if (d->host_owned && d->lease_ms) d->lease_expires = now + d->lease_ms;
+        memcpy(p, a, 4); p += 4;
+        w32(&p, now - d->start_ms);
+        break;
+    case GL_MSG_SET_MODE:
+        LEN(1);
+        if (a[0] > GL_MODE_GAME) { st = GL_ST_BAD_ARG; break; }
+        d->mode = a[0];
+        break;
+    case GL_MSG_SET_BRIGHTNESS:
+        LEN(2);
+        if (r16(a) > 1000) { st = GL_ST_BAD_ARG; break; }
+        d->brightness_req = r16(a);
+        push_brightness(d);
+        w16(&p, gl_dev_applied_brightness(d));
+        break;
+    case GL_MSG_SET_DIMMING:
+        LEN(2);
+        if (r16(a) > 1000) { st = GL_ST_BAD_ARG; break; }
+        set_dimming(d, r16(a));
+        w16(&p, d->dimming);
+        break;
+    case GL_MSG_SET_PANEL_POWER:
+        LEN(1);
+        d->panel_on = a[0] != 0;
+        if (d->drv.panel.set_power(d->drv.panel.ctx, d->panel_on) != 0) st = GL_ST_HW;
+        break;
+    case GL_MSG_SET_VIDEO_FORMAT:
+        LEN(1);
+        if (a[0] > GL_VF_SBS) { st = GL_ST_BAD_ARG; break; }
+        d->video_setting = a[0];
+        if (d->drv.bridge.set_video_format(d->drv.bridge.ctx, a[0]) != 0) st = GL_ST_HW;
+        break;
+    case GL_MSG_SET_REFRESH_HINT:
+        LEN(2);
+        *p++ = (r16(a) > 0 && r16(a) <= 120 && d->drv.bridge.set_refresh_hint(d->drv.bridge.ctx, r16(a)) == 0) ? 1 : 0;
+        break;
+    case GL_MSG_SET_EYE_OFFSETS: {
+        LEN(8);
+        gl_calib_t t = d->ram_calib;
+        t.left_x = (int16_t)r16(a); t.left_y = (int16_t)r16(a + 2);
+        t.right_x = (int16_t)r16(a + 4); t.right_y = (int16_t)r16(a + 6);
+        if (!gl_calib_validate(&t)) { st = GL_ST_BAD_ARG; break; }
+        d->ram_calib = t;
+        break;
+    }
+    case GL_MSG_GET_CALIBRATION: LEN(0); p += gl_calib_encode(&d->ram_calib, p); break;
+    case GL_MSG_IMU_ENABLE:
+        LEN(3);
+        d->imu_rate = r16(a + 1) == 0 ? 200 : (r16(a + 1) > 400 ? 400 : r16(a + 1));
+        if (d->drv.imu.enable(d->drv.imu.ctx, a[0] != 0, d->imu_rate) != 0) { st = GL_ST_HW; break; }
+        d->imu_enabled = a[0] != 0;
+        w16(&p, d->imu_rate);
+        break;
+    case GL_MSG_IMU_RECENTRE: LEN(0); if (d->drv.imu.recentre(d->drv.imu.ctx) != 0) st = GL_ST_HW; break;
+    case GL_MSG_SET_CALIBRATION: {
+        gl_calib_t t;
+        if (!gl_calib_decode(a, n, &t)) { st = GL_ST_BAD_ARG; break; }
+        d->ram_calib = t;
+        push_dimming(d);
+        break;
+    }
+    case GL_MSG_SAVE_CALIBRATION:
+        LEN(0);
+        if (d->ram_calib.generation <= d->flash_calib.generation) d->ram_calib.generation = d->flash_calib.generation + 1;
+        d->ram_calib.valid = true;
+        if (d->drv.store.save_calib(d->drv.store.ctx, &d->ram_calib) != 0) { st = GL_ST_FLASH; break; }
+        d->flash_calib = d->ram_calib;
+        break;
+    case GL_MSG_HOST_CLAIM:
+        LEN(2);
+        if (r16(a) == 0) release_host(d);
+        else { d->host_owned = true; d->lease_ms = r16(a); d->lease_expires = now + r16(a); }
+        break;
+    default: st = GL_ST_UNKNOWN_MSG; break;
+    }
+done:
+    resp[0] = st;
+    *resp_len = st == GL_ST_OK ? (size_t)(p - resp) : 1;
+#undef LEN
+}

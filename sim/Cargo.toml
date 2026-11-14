@@ -1,0 +1,18 @@
+[package]
+name = "glasses-sim"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "glasses_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glasses-sim"
+path = "src/main.rs"
+
+[dependencies]
+glasses-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,57 @@
+//! glasses-sim: mock device with a tiny console.
+//!   ring tap|double|long|next|prev   button click|double|long   temp <C>
+//!   video none|2d|sbs   lease-expire   unplug   status   quit
+use glasses_proto::*;
+use glasses_sim::{spawn, ModelConfig};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse().unwrap())).init();
+    let port: u16 = std::env::args().skip_while(|a| a != "--port").nth(1).and_then(|p| p.parse().ok()).unwrap_or(47800);
+    let h = match spawn(port, ModelConfig::default()).await {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("cannot bind 127.0.0.1:{port}: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("sim ready on {} — type 'help'", h.addr);
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match w.as_slice() {
+            ["ring", k] => match *k {
+                "tap" => h.ring(RingKind::Tap),
+                "double" => h.ring(RingKind::DoubleTap),
+                "long" => h.ring(RingKind::LongPress),
+                "next" => h.ring(RingKind::SwipeNext),
+                "prev" => h.ring(RingKind::SwipePrev),
+                _ => println!("unknown ring kind"),
+            },
+            ["button", a] => match *a {
+                "click" => h.button(ButtonAction::Click),
+                "double" => h.button(ButtonAction::Double),
+                "long" => h.button(ButtonAction::Long),
+                _ => println!("unknown button action"),
+            },
+            ["temp", t] => match t.parse::<f32>() {
+                Ok(t) => h.with_model(|m| { m.handle(0, Request::SimSetTemp((t * 10.0) as i16)); }),
+                Err(_) => println!("bad temperature"),
+            },
+            ["video", v] => {
+                let (d, w, hh, hz) = match *v {
+                    "2d" => (Detected::TwoD, 1920, 1080, 60),
+                    "sbs" => (Detected::Sbs, 3840, 1080, 90),
+                    _ => (Detected::None, 0, 0, 0),
+                };
+                h.with_model(|m| { m.handle(0, Request::SimSetVideo { detected: d, width: w, height: hh, hz }); });
+            }
+            ["lease-expire"] => h.with_model(|m| { m.handle(0, Request::SimLeaseExpire); }),
+            ["unplug"] => h.disconnect_clients(),
+            ["status"] => h.with_model(|m| println!("mode={:?} dim={} bright={} panel={} video={:?}/{:?} hosted={}", m.mode(), m.dimming(), m.applied_brightness(), m.panel_on(), m.video_setting(), m.video_detected(), m.host_owned())),
+            ["quit"] => break,
+            _ => println!("commands: ring <tap|double|long|next|prev>, button <click|double|long>, temp <C>, video <none|2d|sbs>, lease-expire, unplug, status, quit"),
+        }
+    }
+}

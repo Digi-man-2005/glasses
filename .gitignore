@@ -1,0 +1,26 @@
+# Rust / host build output
+target/
+**/*.rs.bk
+# Firmware: ESP-IDF build dir, host-side C test build dir, generated files, local sdkconfig
+firmware/build/
+firmware/build-host/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock
+firmware/test/vectors_gen.h
+# Secrets and local config (the API token normally lives outside the repo; belt and braces)
+token
+*.token
+.env
+.env.*
+glassesd.toml
+*.local.toml
+calibration/*.json
+# Editors / OS / languages
+.DS_Store
+.idea/
+.vscode/
+*.pyc
+__pycache__/
+node_modules/

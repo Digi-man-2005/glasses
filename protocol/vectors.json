@@ -1,0 +1,136 @@
+{
+  "calibration_blob": "010107000000fdff02000400ffff76020300000000f401a401e803e80306666974746564",
+  "cobs": [
+    {
+      "encoded": "01",
+      "input": ""
+    },
+    {
+      "encoded": "0101",
+      "input": "00"
+    },
+    {
+      "encoded": "010101",
+      "input": "0000"
+    },
+    {
+      "encoded": "0311220233",
+      "input": "11220033"
+    },
+    {
+      "encoded": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01",
+      "input": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "encoded": "ff01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010201",
+      "input": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+    }
+  ],
+  "corrupt_frames": [
+    {
+      "name": "bad_crc",
+      "wire": "020103010201010103f94500"
+    },
+    {
+      "name": "truncated",
+      "wire": "0301"
+    }
+  ],
+  "crc16_check": {
+    "crc": 10673,
+    "input_ascii": "123456789"
+  },
+  "event_frames": [
+    {
+      "name": "ring_tap",
+      "wire": "06010205010102050103e8030103334700"
+    },
+    {
+      "name": "thermal",
+      "wire": "060102020101020508e001012003fa7a00"
+    },
+    {
+      "name": "video_changed",
+      "wire": "06010204010102070202050f38045a0343e800"
+    }
+  ],
+  "request_frames": [
+    {
+      "name": "get_info",
+      "wire": "020102010201010103f94500"
+    },
+    {
+      "name": "ping",
+      "wire": "020102020202020407efbeadde6a2400"
+    },
+    {
+      "name": "set_mode_game",
+      "wire": "0201020302030201040273d200"
+    },
+    {
+      "name": "set_brightness",
+      "wire": "02010204020402020520035d5c00"
+    },
+    {
+      "name": "set_dimming",
+      "wire": "020102050205020205e803d3c100"
+    },
+    {
+      "name": "set_panel_power",
+      "wire": "02010206020602010401e0b800"
+    },
+    {
+      "name": "set_video_format_sbs",
+      "wire": "02010207020702010402b39a00"
+    },
+    {
+      "name": "set_refresh_hint",
+      "wire": "0201020802080202025a03f89100"
+    },
+    {
+      "name": "set_eye_offsets",
+      "wire": "020102090209020804ffff02020305fcff4c6900"
+    },
+    {
+      "name": "get_calibration",
+      "wire": "0201020a020a010103449800"
+    },
+    {
+      "name": "imu_enable",
+      "wire": "0201020b020b02030301c803cd0500"
+    },
+    {
+      "name": "imu_recentre",
+      "wire": "0201020c020c0101033c3200"
+    },
+    {
+      "name": "save_calibration",
+      "wire": "0201020e020d010103c8cf00"
+    },
+    {
+      "name": "host_claim",
+      "wire": "0201020f020e020205d007b55f00"
+    },
+    {
+      "name": "set_calibration",
+      "wire": "0201020d020f022404010107010104fdff02020406ffff76020301010112f401a401e803e80306666974746564648100"
+    }
+  ],
+  "response_frames": [
+    {
+      "msg": 1,
+      "name": "get_info",
+      "wire": "04010101020102350102011a01020b474c2d30303031413242330304535455428007380443010105015802640201033801030201020401010440e2010401144f00"
+    },
+    {
+      "msg": 2,
+      "name": "ping",
+      "wire": "0401010202010209010205010102090101039eb600"
+    },
+    {
+      "msg": 10,
+      "name": "get_calibration",
+      "wire": "0401010a020102250104010107010104fdff02020406ffff76020301010112f401a401e803e80306666974746564444000"
+    }
+  ]
+}

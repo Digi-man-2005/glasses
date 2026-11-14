@@ -1,0 +1,18 @@
+# Host-side tests for the portable firmware core (no ESP-IDF needed).
+CC ?= cc
+CFLAGS = -std=c11 -Wall -Wextra -Werror -pedantic -g -fsanitize=address,undefined -Icomponents/glasses_core/include -Itest
+SRC = $(wildcard components/glasses_core/*.c)
+
+test/vectors_gen.h: ../protocol/vectors.json ../tools/gen_c_vectors.py
+	python3 ../tools/gen_c_vectors.py $@
+
+build-host/test_core: test/test_core.c test/vectors_gen.h $(SRC)
+	mkdir -p build-host
+	$(CC) $(CFLAGS) test/test_core.c $(SRC) -o $@
+
+test: build-host/test_core
+	./build-host/test_core
+
+clean:
+	rm -rf build-host
+.PHONY: test clean

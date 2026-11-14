@@ -1,0 +1,538 @@
+//! Pure device model: the reference behaviour the real firmware must match
+//! (ownership rule, STANDALONE ring mapping, thermal policy, calibration store).
+//! No I/O and no clocks: callers pass `now_ms`.
+
+use glasses_proto::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandaloneAction {
+    None,
+    CycleDimming,
+    ToggleVideo,
+    BrightnessUp,
+    BrightnessDown,
+    SleepWake,
+}
+
+/// Flash-stored ring mapping (spec §9). Default per spec §5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingMapping(pub [StandaloneAction; 5]);
+
+impl Default for RingMapping {
+    fn default() -> Self {
+        use StandaloneAction::*;
+        // order = RingKind discriminants: tap, double, long, swipe next, swipe prev
+        RingMapping([CycleDimming, ToggleVideo, SleepWake, BrightnessUp, BrightnessDown])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub thermal_limit_x10: i16,
+    pub thermal_step_ms: u64,
+    pub thermal_hysteresis_x10: i16,
+    pub serial: String,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        ModelConfig { thermal_limit_x10: 450, thermal_step_ms: 5000, thermal_hysteresis_x10: 30, serial: "GL-SIM00001".into() }
+    }
+}
+
+pub const DIM_STEPS: [u16; 4] = [0, 333, 666, 1000];
+const BRIGHTNESS_STEP: i32 = 100;
+const MIN_CAP: u16 = 200;
+
+pub struct DeviceModel {
+    cfg: ModelConfig,
+    pub mapping: RingMapping,
+    mode: Mode,
+    brightness_req: u16,
+    dimming: u16,
+    panel_on: bool,
+    imu_enabled: bool,
+    imu_rate: u16,
+    temp_x10: i16,
+    video_setting: VideoFormat,
+    video_detected: Detected,
+    video_dims: (u16, u16, u16),
+    host_owned: bool,
+    lease_ms: u16,
+    lease_expires: Option<u64>,
+    pub ring_connected: bool,
+    cap_permille: u16,
+    last_thermal_step: Option<u64>,
+    persisted_dimming: u16,
+    ram_calib: Calibration,
+    flash_calib: Calibration,
+    pub rx_bad_frames: u32,
+    start_ms: u64,
+    /// Actions the *firmware* took on its own (for tests/log): never populated while hosted.
+    pub local_actions: Vec<StandaloneAction>,
+    yaw_ref: f32,
+    imu_seq: u8,
+}
+
+impl DeviceModel {
+    pub fn new(cfg: ModelConfig, now_ms: u64) -> Self {
+        DeviceModel {
+            cfg,
+            mapping: RingMapping::default(),
+            mode: Mode::Game, // STANDALONE default
+            brightness_req: 800,
+            dimming: 0,
+            panel_on: true,
+            imu_enabled: false,
+            imu_rate: 200,
+            temp_x10: 300,
+            video_setting: VideoFormat::Auto,
+            video_detected: Detected::TwoD,
+            video_dims: (1920, 1080, 60),
+            host_owned: false,
+            lease_ms: 0,
+            lease_expires: None,
+            ring_connected: true,
+            cap_permille: 1000,
+            last_thermal_step: None,
+            persisted_dimming: 0,
+            ram_calib: Calibration::default(),
+            flash_calib: Calibration::default(),
+            rx_bad_frames: 0,
+            start_ms: now_ms,
+            local_actions: vec![],
+            yaw_ref: 0.0,
+            imu_seq: 0,
+        }
+    }
+
+    pub fn host_owned(&self) -> bool {
+        self.host_owned
+    }
+    pub fn dimming(&self) -> u16 {
+        self.dimming
+    }
+    pub fn applied_brightness(&self) -> u16 {
+        self.brightness_req.min(self.cap_permille)
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn panel_on(&self) -> bool {
+        self.panel_on
+    }
+    pub fn imu_enabled(&self) -> bool {
+        self.imu_enabled
+    }
+    pub fn imu_rate(&self) -> u16 {
+        self.imu_rate
+    }
+    pub fn video_setting(&self) -> VideoFormat {
+        self.video_setting
+    }
+    pub fn video_detected(&self) -> Detected {
+        self.video_detected
+    }
+    pub fn calibration(&self) -> &Calibration {
+        &self.ram_calib
+    }
+    pub fn flash_calibration(&self) -> &Calibration {
+        &self.flash_calib
+    }
+    pub fn offsets(&self) -> EyeOffsets {
+        self.ram_calib.offsets.clone()
+    }
+
+    /// Effective output format after resolving AUTO against the detected input.
+    pub fn effective_format(&self) -> Detected {
+        match self.video_setting {
+            VideoFormat::Auto => self.video_detected,
+            VideoFormat::TwoD => Detected::TwoD,
+            VideoFormat::Sbs => Detected::Sbs,
+        }
+    }
+
+    fn info(&self, now_ms: u64) -> DeviceInfo {
+        DeviceInfo {
+            proto_version: PROTO_VERSION,
+            fw: (0, 1, 0),
+            serial: self.cfg.serial.clone(),
+            hw_revision: 0,
+            panel_type: "SIM".into(),
+            panel_w: 1920,
+            panel_h: 1080,
+            caps: caps::IMU | caps::DIMMING | caps::TEMP | caps::BUTTON | caps::REFRESH_HINT | caps::PERSIST_CAL | caps::BLE_RING,
+            state: DeviceState {
+                mode: self.mode,
+                brightness: self.applied_brightness(),
+                dimming: self.dimming,
+                panel_on: self.panel_on,
+                imu_enabled: self.imu_enabled,
+                temp_c_x10: self.temp_x10,
+                video_setting: self.video_setting,
+                video_detected: self.video_detected,
+                host_owned: self.host_owned,
+                ring_connected: self.ring_connected,
+            },
+            rx_bad_frames: self.rx_bad_frames,
+            uptime_ms: (now_ms - self.start_ms) as u32,
+            reset_reason: 0,
+        }
+    }
+
+    fn set_dimming(&mut self, v: u16) -> u16 {
+        self.dimming = v.min(1000);
+        if self.mode == Mode::Game {
+            self.persisted_dimming = self.dimming;
+        }
+        self.ram_calib.dim_output(self.dimming)
+    }
+
+    /// Handle one request. Returns status, body and any events to emit.
+    pub fn handle(&mut self, now_ms: u64, req: Request) -> (Status, ResponseBody, Vec<Event>) {
+        use ResponseBody as B;
+        let ok = |b| (Status::Ok, b, vec![]);
+        match req {
+            Request::GetInfo => ok(B::Info(Box::new(self.info(now_ms)))),
+            Request::Ping { nonce } => {
+                if self.host_owned && self.lease_ms > 0 {
+                    self.lease_expires = Some(now_ms + self.lease_ms as u64);
+                }
+                ok(B::Pong { nonce, uptime_ms: (now_ms - self.start_ms) as u32 })
+            }
+            Request::SetMode(m) => {
+                self.mode = m;
+                ok(B::Empty)
+            }
+            Request::SetBrightness(v) => {
+                if v > 1000 {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.brightness_req = v;
+                ok(B::Applied(self.applied_brightness()))
+            }
+            Request::SetDimming(v) => {
+                if v > 1000 {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.set_dimming(v);
+                ok(B::Applied(self.dimming))
+            }
+            Request::SetPanelPower(on) => {
+                self.panel_on = on;
+                ok(B::Empty)
+            }
+            Request::SetVideoFormat(f) => {
+                self.video_setting = f;
+                ok(B::Empty)
+            }
+            Request::SetRefreshHint(hz) => ok(B::Accepted(hz > 0 && hz <= 120)),
+            Request::SetEyeOffsets(o) => {
+                if !o.in_range() {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.ram_calib.offsets = o;
+                ok(B::Empty)
+            }
+            Request::GetCalibration => ok(B::Calibration(Box::new(self.ram_calib.clone()))),
+            Request::ImuEnable { enable, rate_hz } => {
+                self.imu_enabled = enable;
+                self.imu_rate = if rate_hz == 0 { 200 } else { rate_hz.min(400) };
+                ok(B::ImuRate(self.imu_rate))
+            }
+            Request::ImuRecentre => {
+                self.yaw_ref = Self::raw_yaw(now_ms);
+                ok(B::Empty)
+            }
+            Request::SetCalibration(c) => {
+                if c.validate().is_err() {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.ram_calib = c;
+                ok(B::Empty)
+            }
+            Request::SaveCalibration => {
+                if self.ram_calib.generation <= self.flash_calib.generation {
+                    self.ram_calib.generation = self.flash_calib.generation + 1;
+                }
+                self.ram_calib.valid = true;
+                self.flash_calib = self.ram_calib.clone();
+                ok(B::Empty)
+            }
+            Request::HostClaim { lease_ms } => {
+                if lease_ms == 0 {
+                    self.release_host();
+                } else {
+                    self.host_owned = true;
+                    self.lease_ms = lease_ms;
+                    self.lease_expires = Some(now_ms + lease_ms as u64);
+                }
+                ok(B::Empty)
+            }
+            Request::SimRingEvent(k) => (Status::Ok, B::Empty, self.ring_input(now_ms, k)),
+            Request::SimSetTemp(t) => {
+                self.temp_x10 = t;
+                ok(B::Empty)
+            }
+            Request::SimSetVideo { detected, width, height, hz } => {
+                self.video_detected = detected;
+                self.video_dims = (width, height, hz);
+                (Status::Ok, B::Empty, vec![Event::VideoFormatChanged { detected, width, height, hz }])
+            }
+            Request::SimLeaseExpire => {
+                self.release_host();
+                ok(B::Empty)
+            }
+        }
+    }
+
+    /// Scripted head motion: slow ±20° yaw sweep (radians).
+    fn raw_yaw(now_ms: u64) -> f32 {
+        20f32.to_radians() * (now_ms as f32 / 1000.0 * 0.5).sin()
+    }
+
+    /// Next simulated orientation sample (yaw relative to the last recentre).
+    pub fn imu_sample(&mut self, now_ms: u64) -> ImuSample {
+        let yaw = Self::raw_yaw(now_ms) - self.yaw_ref;
+        let (s, c) = ((yaw / 2.0).sin(), (yaw / 2.0).cos());
+        self.imu_seq = self.imu_seq.wrapping_add(1);
+        ImuSample::from_quat([c, 0.0, s, 0.0], (now_ms * 1000) as u16, 3, self.imu_seq)
+    }
+
+    /// Return to STANDALONE: GAME defaults, remembered dimming, auto video.
+    fn release_host(&mut self) {
+        let was = self.host_owned;
+        self.host_owned = false;
+        self.lease_expires = None;
+        self.lease_ms = 0;
+        if was {
+            self.mode = Mode::Game;
+            self.dimming = self.persisted_dimming;
+            self.video_setting = VideoFormat::Auto;
+            self.imu_enabled = false;
+            self.panel_on = true;
+        }
+    }
+
+    /// The ownership rule (spec §5): exactly one side acts on a ring event.
+    pub fn ring_input(&mut self, now_ms: u64, kind: RingKind) -> Vec<Event> {
+        if self.host_owned {
+            return vec![Event::Ring { kind, ts_ms: now_ms as u32 }];
+        }
+        let action = self.mapping.0[kind as usize];
+        self.apply_local(action);
+        vec![]
+    }
+
+    pub fn button_input(&mut self, now_ms: u64, action: ButtonAction) -> Vec<Event> {
+        // Hosted: forward the raw gesture once (host maps it). Standalone: act locally.
+        if self.host_owned {
+            return vec![Event::Button { action, ts_ms: now_ms as u32 }];
+        }
+        match action.as_ring_kind() {
+            Some(k) => self.ring_input(now_ms, k),
+            None => vec![],
+        }
+    }
+
+    fn apply_local(&mut self, action: StandaloneAction) {
+        use StandaloneAction::*;
+        if action != None {
+            self.local_actions.push(action);
+        }
+        match action {
+            None => {}
+            CycleDimming => {
+                let next = DIM_STEPS.iter().copied().find(|&s| s > self.dimming).unwrap_or(DIM_STEPS[0]);
+                self.set_dimming(next);
+            }
+            ToggleVideo => {
+                self.video_setting = if self.effective_format() == Detected::Sbs { VideoFormat::TwoD } else { VideoFormat::Sbs };
+            }
+            BrightnessUp => self.brightness_req = (self.brightness_req as i32 + BRIGHTNESS_STEP).clamp(0, 1000) as u16,
+            BrightnessDown => self.brightness_req = (self.brightness_req as i32 - BRIGHTNESS_STEP).clamp(0, 1000) as u16,
+            SleepWake => self.panel_on = !self.panel_on,
+        }
+    }
+
+    /// Periodic housekeeping: lease expiry and thermal policy.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
+        let mut ev = vec![];
+        if let Some(t) = self.lease_expires {
+            if now_ms >= t {
+                self.release_host();
+            }
+        }
+        let over = self.temp_x10 > self.cfg.thermal_limit_x10;
+        let due = self.last_thermal_step.map_or(true, |t| now_ms - t >= self.cfg.thermal_step_ms);
+        if over && due && self.cap_permille > MIN_CAP {
+            self.cap_permille = (self.cap_permille as i32 - BRIGHTNESS_STEP).max(MIN_CAP as i32) as u16;
+            self.last_thermal_step = Some(now_ms);
+            let level = if self.cap_permille <= 300 { ThermalLevel::Critical } else { ThermalLevel::Reduced };
+            ev.push(Event::Thermal { temp_c_x10: self.temp_x10, level, cap_permille: self.cap_permille });
+        } else if !over && self.cap_permille < 1000 && self.temp_x10 <= self.cfg.thermal_limit_x10 - self.cfg.thermal_hysteresis_x10 {
+            self.cap_permille = 1000;
+            self.last_thermal_step = None;
+            ev.push(Event::Thermal { temp_c_x10: self.temp_x10, level: ThermalLevel::Clear, cap_permille: 1000 });
+        }
+        ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> DeviceModel {
+        DeviceModel::new(ModelConfig { thermal_step_ms: 100, ..Default::default() }, 0)
+    }
+
+    fn claim(m: &mut DeviceModel, now: u64) {
+        m.handle(now, Request::HostClaim { lease_ms: 2000 });
+    }
+
+    #[test]
+    fn standalone_boot_defaults() {
+        let m = model();
+        assert_eq!(m.mode(), Mode::Game);
+        assert_eq!(m.video_setting(), VideoFormat::Auto);
+        assert!(!m.host_owned());
+    }
+
+    #[test]
+    fn ownership_exactly_one_actor() {
+        let mut m = model();
+        // STANDALONE: firmware acts, nothing forwarded.
+        let ev = m.ring_input(10, RingKind::Tap);
+        assert!(ev.is_empty());
+        assert_eq!(m.dimming(), 333);
+        assert_eq!(m.local_actions, vec![StandaloneAction::CycleDimming]);
+        // HOSTED: firmware forwards, does NOT act.
+        claim(&mut m, 20);
+        let ev = m.ring_input(30, RingKind::Tap);
+        assert_eq!(ev, vec![Event::Ring { kind: RingKind::Tap, ts_ms: 30 }]);
+        assert_eq!(m.dimming(), 333);
+        assert_eq!(m.local_actions.len(), 1);
+    }
+
+    #[test]
+    fn lease_expiry_returns_to_standalone_with_game_defaults() {
+        let mut m = model();
+        claim(&mut m, 0);
+        m.handle(1, Request::SetMode(Mode::Work));
+        m.handle(1, Request::SetDimming(100));
+        m.handle(1, Request::SetVideoFormat(VideoFormat::Sbs));
+        assert!(m.tick(1999).is_empty() && m.host_owned());
+        m.handle(1500, Request::Ping { nonce: 1 }); // renews
+        m.tick(3000);
+        assert!(m.host_owned());
+        m.tick(3600);
+        assert!(!m.host_owned());
+        assert_eq!(m.mode(), Mode::Game);
+        assert_eq!(m.video_setting(), VideoFormat::Auto);
+        assert_eq!(m.dimming(), 0, "WORK-mode dimming must not be remembered as the standalone level");
+        // events act locally again
+        assert!(m.ring_input(4000, RingKind::DoubleTap).is_empty());
+        assert_eq!(m.video_setting(), VideoFormat::Sbs);
+    }
+
+    #[test]
+    fn explicit_release_equals_lease_expiry() {
+        let mut m = model();
+        claim(&mut m, 0);
+        m.handle(1, Request::HostClaim { lease_ms: 0 });
+        assert!(!m.host_owned());
+    }
+
+    #[test]
+    fn standalone_mapping_per_spec() {
+        let mut m = model();
+        for want in [333, 666, 1000, 0] {
+            m.ring_input(0, RingKind::Tap);
+            assert_eq!(m.dimming(), want);
+        }
+        m.ring_input(0, RingKind::SwipeNext);
+        assert_eq!(m.applied_brightness(), 900);
+        m.ring_input(0, RingKind::SwipePrev);
+        m.ring_input(0, RingKind::SwipePrev);
+        assert_eq!(m.applied_brightness(), 700);
+        m.ring_input(0, RingKind::LongPress);
+        assert!(!m.panel_on());
+        m.ring_input(0, RingKind::LongPress);
+        assert!(m.panel_on());
+        // toggle 2D<->SBS, starting from AUTO/2D input
+        m.ring_input(0, RingKind::DoubleTap);
+        assert_eq!(m.effective_format(), Detected::Sbs);
+        m.ring_input(0, RingKind::DoubleTap);
+        assert_eq!(m.effective_format(), Detected::TwoD);
+    }
+
+    #[test]
+    fn standalone_remembers_dimming_across_hosted_session() {
+        let mut m = model();
+        m.ring_input(0, RingKind::Tap);
+        m.ring_input(0, RingKind::Tap); // 666
+        claim(&mut m, 0);
+        m.handle(1, Request::SetMode(Mode::Work));
+        m.handle(1, Request::SetDimming(0));
+        m.handle(5000, Request::SimLeaseExpire);
+        assert_eq!(m.dimming(), 666);
+    }
+
+    #[test]
+    fn button_forwarded_once_when_hosted() {
+        let mut m = model();
+        claim(&mut m, 0);
+        let ev = m.button_input(5, ButtonAction::Click);
+        assert_eq!(ev, vec![Event::Button { action: ButtonAction::Click, ts_ms: 5 }]);
+        assert!(m.local_actions.is_empty());
+        let mut s = model();
+        assert!(s.button_input(5, ButtonAction::Click).is_empty());
+        assert_eq!(s.local_actions.len(), 1);
+    }
+
+    #[test]
+    fn thermal_policy_steps_and_recovers() {
+        let mut m = model();
+        m.handle(0, Request::SimSetTemp(500));
+        let e = m.tick(0);
+        assert!(matches!(e[0], Event::Thermal { level: ThermalLevel::Reduced, cap_permille: 900, .. }));
+        assert!(m.tick(50).is_empty(), "step interval respected");
+        for t in 1..=10 {
+            m.tick(t * 100);
+        }
+        assert_eq!(m.applied_brightness(), 200);
+        // SET_BRIGHTNESS is clamped, not an error
+        let (st, b, _) = m.handle(2000, Request::SetBrightness(1000));
+        assert_eq!((st, b), (Status::Ok, ResponseBody::Applied(200)));
+        m.handle(2000, Request::SimSetTemp(430)); // inside hysteresis band
+        assert!(m.tick(2100).is_empty());
+        m.handle(2000, Request::SimSetTemp(400));
+        let e = m.tick(2200);
+        assert!(matches!(e[0], Event::Thermal { level: ThermalLevel::Clear, cap_permille: 1000, .. }));
+    }
+
+    #[test]
+    fn calibration_save_bumps_generation_and_validates() {
+        let mut m = model();
+        let off = EyeOffsets { left_x: 2, left_y: 0, right_x: -2, right_y: 1 };
+        m.handle(0, Request::SetEyeOffsets(off.clone()));
+        assert_eq!(m.flash_calibration().generation, 0);
+        m.handle(0, Request::SaveCalibration);
+        assert_eq!(m.flash_calibration().generation, 1);
+        assert!(m.flash_calibration().valid);
+        assert_eq!(m.flash_calibration().offsets, off);
+        let bad = EyeOffsets { left_x: 500, ..off };
+        assert_eq!(m.handle(0, Request::SetEyeOffsets(bad)).0, Status::BadArg);
+    }
+
+    #[test]
+    fn video_events() {
+        let mut m = model();
+        let (_, _, ev) = m.handle(0, Request::SimSetVideo { detected: Detected::Sbs, width: 3840, height: 1080, hz: 90 });
+        assert_eq!(ev.len(), 1);
+        assert_eq!(m.effective_format(), Detected::Sbs);
+        m.handle(0, Request::SetVideoFormat(VideoFormat::TwoD));
+        assert_eq!(m.effective_format(), Detected::TwoD);
+    }
+}

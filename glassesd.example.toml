@@ -1,0 +1,14 @@
+# Copy to glassesd.toml (git-ignored) and edit. Unknown keys are errors.
+[api]
+port = 47810
+
+[device]
+# sim_addr = "127.0.0.1:47800"   # use the simulator instead of USB
+start_mode = "work"              # "off" | "work"
+
+[modes.game]
+dimming = 800
+refresh_hz = 90
+
+[input.work]
+# tap = "select_dismiss"
