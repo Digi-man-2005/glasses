@@ -73,7 +73,8 @@ the hint lets the bridge retime. `accepted = 0` → bridge cannot honour it.
 ```
 proto_version u8 | fw_major u8, fw_minor u8, fw_patch u8 | serial str | hw_revision u8
 panel_type str | panel_w u16 | panel_h u16 | caps u32
-  caps: b0 IMU, b1 DIMMING, b2 TEMP, b3 BUTTON, b4 REFRESH_HINT, b5 PERSIST_CAL, b6 BLE_RING
+  caps: b0 IMU, b1 DIMMING, b2 TEMP, b3 BUTTON, b4 REFRESH_HINT, b5 PERSIST_CAL, b6 BLE_RING,
+        b7 HW_EYE_OFFSETS (bridge applies the stored eye offsets in hardware)
 state: mode u8 | brightness u16 | dimming u16 | panel_on u8 | imu_enabled u8
        temp_c_x10 i16 (0x7FFF unavailable) | video_setting u8 | video_detected u8
        (0 none,1 2D,2 SBS) | host_owned u8 | ring_connected u8
@@ -90,6 +91,11 @@ inputs strictly increasing, 0 and 1000 are both clamp ends. ≤ 244 bytes by con
 Flash: two 4 KiB sectors, A/B ping-pong. Record: `"GLCL" | record_version u16 |
 generation u32 | length u16 | blob | crc32`. Boot picks the valid record with the higher
 generation; else factory defaults and `valid = 0`. Save writes the *other* sector.
+
+**Who applies the offsets.** If `caps.HW_EYE_OFFSETS` is set the bridge applies them (so they also work
+in STANDALONE) and the host compositor must not shift the image again. If it is clear (the stub, and
+any bridge that cannot) the host compositor applies them in software; STANDALONE then has no
+per-eye alignment. Exactly one side applies them. `TODO(datasheet)`: which applies to the real bridge.
 
 Host mirror `<config>/glasses/calibration/<serial>.json`. On connect the newer
 `generation` wins and is copied the other way.

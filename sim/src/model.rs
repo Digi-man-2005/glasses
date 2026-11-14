@@ -32,11 +32,13 @@ pub struct ModelConfig {
     pub thermal_step_ms: u64,
     pub thermal_hysteresis_x10: i16,
     pub serial: String,
+    /// Advertise `caps::HW_EYE_OFFSETS` (the bridge applies eye offsets itself).
+    pub hw_eye_offsets: bool,
 }
 
 impl Default for ModelConfig {
     fn default() -> Self {
-        ModelConfig { thermal_limit_x10: 450, thermal_step_ms: 5000, thermal_hysteresis_x10: 30, serial: "GL-SIM00001".into() }
+        ModelConfig { thermal_limit_x10: 450, thermal_step_ms: 5000, thermal_hysteresis_x10: 30, serial: "GL-SIM00001".into(), hw_eye_offsets: false }
     }
 }
 
@@ -161,7 +163,7 @@ impl DeviceModel {
             panel_type: "SIM".into(),
             panel_w: 1920,
             panel_h: 1080,
-            caps: caps::IMU | caps::DIMMING | caps::TEMP | caps::BUTTON | caps::REFRESH_HINT | caps::PERSIST_CAL | caps::BLE_RING,
+            caps: caps::IMU | caps::DIMMING | caps::TEMP | caps::BUTTON | caps::REFRESH_HINT | caps::PERSIST_CAL | caps::BLE_RING | if self.cfg.hw_eye_offsets { caps::HW_EYE_OFFSETS } else { 0 },
             state: DeviceState {
                 mode: self.mode,
                 brightness: self.applied_brightness(),

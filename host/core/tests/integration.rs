@@ -95,7 +95,7 @@ async fn work_game_switch_is_fast_reversible_and_applies_bundle() {
         assert_eq!(m.dimming(), 800);
         assert_eq!(m.video_setting(), VideoFormat::Auto);
     });
-    assert!(drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Renderer(glassesd::mode::RendererPath::Passthrough))));
+    assert!(drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Renderer { path: glassesd::mode::RendererPath::Passthrough })));
     // reversible
     r.d.revert_mode().await.unwrap();
     assert_eq!(r.d.mode(), Mode::Work);
@@ -153,7 +153,7 @@ async fn video_format_follows_source_when_auto() {
         glassesd::device::DeviceClient::connect(s).await.unwrap()
     };
     c.call(Request::SimSetVideo { detected: Detected::Sbs, width: 3840, height: 1080, hz: 90 }).await.unwrap();
-    until("compositor told SBS", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::OutputSbs(true)))).await;
+    until("compositor told SBS", || drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::OutputSbs { sbs: true }))).await;
     let calls = r.display.calls.lock().unwrap().clone();
     assert!(calls.last().unwrap().width == 3840);
     let _ = std::fs::remove_dir_all(&r.dir);
@@ -450,5 +450,161 @@ async fn transient_mismatch_during_a_mode_switch_stays_silent() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!saw(&mut ev, "video_mismatch"), "a mismatch that resolves within the grace period must not warn");
     assert!(r.d.status().await["video"]["mismatch"].is_null());
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+// ───────────── M2: test patterns, offsets API, frame stats ─────────────
+
+use glassesd::pattern::Pattern;
+
+#[tokio::test]
+async fn patterns_need_the_compositor_and_clear_on_mode_change() {
+    let mut r = rig("pat", "off").await;
+    until("connected", || r.sim.with_model(|m| m.host_owned())).await;
+    assert!(r.d.set_pattern(Some(Pattern::Crosshair)).is_err(), "no pattern while OFF");
+    r.d.set_mode(Mode::Work).await.unwrap();
+    drain(&mut r.comp);
+    r.d.set_pattern(Some(Pattern::Text)).unwrap();
+    assert!(drain(&mut r.comp).iter().any(|c| matches!(c, CompositorCmd::Pattern { pattern: Some(Pattern::Text) })));
+    assert_eq!(r.d.status().await["pattern"], "text");
+    // GAME passthrough has the compositor out of the video path: refused
+    r.d.set_mode(Mode::Game).await.unwrap();
+    assert_eq!(r.d.status().await["pattern"], Value::Null, "mode change clears the pattern");
+    assert!(r.d.set_pattern(Some(Pattern::Text)).unwrap_err().to_string().contains("video path"));
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn ring_swipes_cycle_patterns_while_one_is_shown() {
+    let r = rig("patring", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_pattern(Some(Pattern::Crosshair)).unwrap();
+    r.sim.ring(RingKind::SwipeNext);
+    until("next", || r.d.pattern() == Some(Pattern::Vertical)).await;
+    r.sim.ring(RingKind::SwipePrev);
+    until("prev", || r.d.pattern() == Some(Pattern::Crosshair)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await; // same gesture inside 60 ms counts as a duplicate
+    r.sim.ring(RingKind::SwipePrev);
+    until("wrap", || r.d.pattern() == Some(Pattern::Pacing)).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn compositor_api_state_events_and_pattern_rpc() {
+    let r = rig("compapi", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let token = "t".repeat(40);
+    let addr = api::serve(r.d.clone(), 0, token.clone()).await.unwrap();
+    let mut ws = ws_connect(addr, Some(&token), false).await.unwrap();
+    let v = rpc(&mut ws, 1, "get_compositor_state", json!({})).await;
+    assert_eq!(v["result"]["renderer"], "compositor");
+    assert_eq!(v["result"]["software_offsets"], true);
+    assert_eq!(v["result"]["output_sbs"], true);
+    // pattern over RPC, and the compositor notification reaches API clients
+    let v = rpc(&mut ws, 2, "set_pattern", json!({"name": "colorbars"})).await;
+    assert_eq!(v["result"]["pattern"], "colorbars");
+    let mut saw_note = false;
+    for _ in 0..20 {
+        let m = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
+        let Ok(Some(Ok(m))) = m else { break };
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if v["method"] == "compositor" && v["params"]["cmd"] == "pattern" && v["params"]["pattern"] == "colorbars" {
+            saw_note = true;
+            break;
+        }
+    }
+    assert!(saw_note, "compositor notification missing");
+    let v = rpc(&mut ws, 3, "set_pattern", json!({"name": "bogus"})).await;
+    assert_eq!(v["error"]["code"], -32602);
+    assert!(v["error"]["message"].as_str().unwrap().contains("crosshair"));
+    let v = rpc(&mut ws, 4, "set_pattern", json!({"name": "off"})).await;
+    assert_eq!(v["result"]["pattern"], Value::Null);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn eye_offsets_apply_immediately_and_survive_daemon_restart() {
+    let r = rig("offs", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let mut ws_events = r.d.subscribe();
+    let res = r.d.set_eye_offsets(EyeOffsets { left_x: 3, left_y: -2, right_x: 1, right_y: 4 }, true).await.unwrap();
+    assert_eq!(res["saved"], true);
+    // immediate: device RAM and compositor notification
+    r.sim.with_model(|m| assert_eq!(m.offsets().left_x, 3));
+    let e = wait_event(&mut ws_events, "compositor").await;
+    let _ = e; // first compositor event after the call; the state snapshot is the authority:
+    let st = r.d.compositor_state();
+    assert_eq!(st["offsets"]["left_x"], 3);
+    assert_eq!(st["offsets"]["right_y"], 4);
+    // persisted on both sides
+    r.sim.with_model(|m| assert!(m.flash_calibration().valid && m.flash_calibration().offsets.right_y == 4));
+    assert!(std::fs::read_to_string(r.dir.join("calibration/GL-SIM00001.json")).unwrap().contains("\"left_x\": 3"));
+
+    // "restart": a brand-new daemon with the same config dir against the same device
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", r.dir.to_str().unwrap())).unwrap();
+    let (d2, _c2) = Daemon::new(cfg.clone(), Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(r.sim.addr.to_string())) });
+    let runner = d2.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("restarted daemon knows the offsets", || d2.compositor_state()["offsets"]["left_x"] == 3).await;
+
+    // and with a *blank* device (replaced hardware): the host mirror is pushed back
+    let sim2 = spawn(0, ModelConfig::default()).await.unwrap();
+    let (d3, _c3) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim2.addr.to_string())) });
+    let runner = d3.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("pushed to blank device", || sim2.with_model(|m| m.flash_calibration().offsets.left_x == 3)).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn eye_offset_validation_and_calibration_exclusion() {
+    let r = rig("offval", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let bad = EyeOffsets { left_x: 500, left_y: 0, right_x: 0, right_y: 0 };
+    assert!(r.d.set_eye_offsets(bad, true).await.is_err());
+    r.sim.with_model(|m| assert_eq!(m.offsets(), EyeOffsets::ZERO));
+    r.d.start_calibration().await.unwrap();
+    assert!(r.d.set_eye_offsets(EyeOffsets::ZERO, true).await.unwrap_err().to_string().contains("calibration session"));
+    r.d.finish_calibration(false).await.unwrap();
+    // live-only change does not touch flash
+    r.d.set_eye_offsets(EyeOffsets { left_x: 1, ..EyeOffsets::ZERO }, false).await.unwrap();
+    r.sim.with_model(|m| {
+        assert_eq!(m.offsets().left_x, 1);
+        assert!(!m.flash_calibration().valid);
+    });
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn bridge_that_applies_offsets_in_hardware_stops_the_compositor_doing_it() {
+    let sim = spawn(0, ModelConfig { hw_eye_offsets: true, ..Default::default() }).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("glasses-it-hwoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", dir.to_str().unwrap())).unwrap();
+    let (d, mut comp) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("work", || d.mode() == Mode::Work).await;
+    d.set_eye_offsets(EyeOffsets { left_x: 2, ..EyeOffsets::ZERO }, false).await.unwrap();
+    assert_eq!(d.compositor_state()["software_offsets"], false);
+    let mut last = None;
+    while let Ok(c) = comp.try_recv() {
+        if let CompositorCmd::Offsets { software, .. } = c {
+            last = Some(software);
+        }
+    }
+    assert_eq!(last, Some(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frame_stats_reported_by_the_compositor_show_in_status() {
+    let r = rig("fstats", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    assert!(r.d.status().await["compositor"]["frame_stats"].is_null());
+    r.d.report_frame_stats(glassesd::daemon::FrameStatsReport { frames: 120, avg_ms: 16.7, p50_ms: 16.6, p99_ms: 17.9, max_ms: 21.0, missed: 1, fps: 59.9, target_hz: 60.0, window: "preview".into() });
+    let st = r.d.status().await;
+    assert_eq!(st["compositor"]["frame_stats"]["missed"], 1);
+    assert_eq!(st["compositor"]["frame_stats"]["window"], "preview");
     let _ = std::fs::remove_dir_all(&r.dir);
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "host/core", "host/cli", "sim"]
+members = ["protocol", "host/core", "host/cli", "host/compositor", "tools/calibration", "sim"]
 
 [workspace.package]
 edition = "2021"

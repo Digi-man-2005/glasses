@@ -1,0 +1,23 @@
+[package]
+name = "glasses-calibrate"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "glasses_calibrate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glasses-calibrate"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+glasses-proto.workspace = true
+glassesd = { path = "../../host/core" }
+glasses-sim = { path = "../../sim" }

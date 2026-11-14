@@ -1,12 +1,49 @@
 name: ci
+# Full matrix on pushes to main and on pull requests only. A new push to the same ref
+# cancels the superseded run (saves Actions minutes on a private repo).
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: detect firmware/protocol changes
+    runs-on: ubuntu-latest
+    outputs:
+      firmware: ${{ steps.f.outputs.firmware }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: f
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+          else
+            range="${{ github.event.before }}..${{ github.sha }}"
+          fi
+          # No usable base (first push, force push): be safe and run everything.
+          if ! git diff --name-only $range > changed.txt 2>/dev/null; then
+            echo "no usable diff range ($range); running firmware jobs"
+            echo "firmware=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat changed.txt
+          if grep -qE '^(firmware/|protocol/|tools/gen_c_vectors\.py|\.github/workflows/ci\.yml)' changed.txt; then
+            echo "firmware=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "firmware=false" >> "$GITHUB_OUTPUT"
+          fi
+
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -20,8 +57,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build (hardware transports on)
         run: cargo build --workspace --all-targets
-      - name: Test (protocol, daemon, simulator integration)
+      - name: Test (protocol, daemon, compositor, simulator integration)
         run: cargo test --workspace --no-fail-fast
+      - name: GPU adapter report (offscreen tests run, or skip, on this runner)
+        shell: bash
+        run: cargo test -p glasses-compositor --test gpu -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sort | uniq -c
       - name: Build simulator-only daemon
         run: cargo build -p glassesd --no-default-features
       - name: Shared vectors are current
@@ -30,6 +70,8 @@ jobs:
 
   firmware-core:
     name: firmware core C tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,10 +86,21 @@ jobs:
 
   firmware-build:
     name: firmware ESP32-S3 build (ESP-IDF 5.3)
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ubuntu-latest
     container: espressif/idf:v5.3.2
     steps:
       - uses: actions/checkout@v4
+      - name: Cache ESP-IDF build dir and managed components
+        uses: actions/cache@v4
+        with:
+          path: |
+            firmware/build
+            firmware/managed_components
+          key: idf-5.3.2-${{ hashFiles('firmware/sdkconfig.defaults', 'firmware/main/idf_component.yml') }}-${{ github.sha }}
+          restore-keys: |
+            idf-5.3.2-${{ hashFiles('firmware/sdkconfig.defaults', 'firmware/main/idf_component.yml') }}-
       - name: Compile
         working-directory: firmware
         shell: bash

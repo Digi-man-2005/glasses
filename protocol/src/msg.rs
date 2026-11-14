@@ -137,6 +137,9 @@ pub mod caps {
     pub const REFRESH_HINT: u32 = 1 << 4;
     pub const PERSIST_CAL: u32 = 1 << 5;
     pub const BLE_RING: u32 = 1 << 6;
+    /// The bridge/panel applies the per-eye offsets itself, so the host compositor must NOT
+    /// (otherwise the alignment would be applied twice).
+    pub const HW_EYE_OFFSETS: u32 = 1 << 7;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
