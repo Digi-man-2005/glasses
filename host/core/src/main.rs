@@ -37,7 +37,7 @@ async fn main() {
         return;
     }
     let json_logs = std::env::args().any(|a| a == "--json-logs");
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let filter = glassesd::log_filter("info");
     if json_logs {
         tracing_subscriber::fmt().json().with_env_filter(filter).init();
     } else {
