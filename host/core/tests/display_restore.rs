@@ -240,3 +240,23 @@ fn many_cycles_never_drift_from_the_original() {
     r.assert_untouched_builtin();
     let _ = Path::new(&r.dir);
 }
+
+#[test]
+fn the_live_scenario_switches_holds_restores_and_verifies() {
+    let r = rig("live");
+    let out = Command::new(HARNESS)
+        .args(["live", "--backend", &r.spec, "--display", "sim:1", "--mode", "3840x1080@90", "--hold", "1", "--guard", GUARD, "--journal", r.journal.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("verified: back to 1920x1080@60"), "{text}");
+    assert_eq!(r.glasses(), original());
+    // refuses a mode the display does not advertise, and a hold above 5 s, changing nothing
+    for args in [["--mode", "1234x567@60", "--hold", "1"], ["--mode", "3840x1080@90", "--hold", "6"]] {
+        let out = Command::new(HARNESS).args(["live", "--backend", &r.spec, "--display", "sim:1", args[0], args[1], args[2], args[3], "--guard", GUARD, "--journal", r.journal.to_str().unwrap()]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert_eq!(r.glasses(), original());
+    r.assert_untouched_builtin();
+}
