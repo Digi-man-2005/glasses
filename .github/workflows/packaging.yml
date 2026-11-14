@@ -1,0 +1,57 @@
+name: packaging
+
+# Builds the installable artifacts. On a tag v* the artifacts are attached to a DRAFT release.
+# No signing secrets are needed: macOS is ad-hoc signed and Windows unsigned until credentials exist
+# (docs/packaging.md explains how to switch to Developer ID / a code-signing certificate).
+on:
+  pull_request:
+    paths: ['packaging/**', '.github/workflows/packaging.yml']
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Glasses.app and the dmg (ad-hoc signed)
+        run: packaging/macos/build.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: macos-dmg, path: dist/macos/*.dmg }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build the installer (unsigned)
+        shell: pwsh
+        run: packaging\windows\build.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-installer, path: dist/windows/*.exe }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: Draft release with the artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft --generate-notes --title "${{ github.ref_name }}" artifacts/*/*

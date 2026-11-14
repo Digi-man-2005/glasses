@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "glasses-calibrate"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "glasses-proto",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "glasses-compositor"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "glasses-proto"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "glasses-sim"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "glasses-proto",
  "tokio",
@@ -784,9 +784,10 @@ dependencies = [
 
 [[package]]
 name = "glassesctl"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
+ "glasses-proto",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -794,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "glassesd"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",

@@ -65,6 +65,10 @@ fn write_png(path: &PathBuf, img: &Image) -> Result<(), String> {
 fn main() {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into())).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("glasses-compositor {}", glasses_proto::version_string());
+        return;
+    }
     if args.first().map(String::as_str) == Some("optics-gen-test") {
         let Some(out) = args.get(1) else { return eprintln!("usage: glasses-compositor optics-gen-test <out.toml> [strength]") };
         let strength: f32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.25);

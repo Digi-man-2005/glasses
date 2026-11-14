@@ -19,6 +19,10 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("glassesd {}", glasses_proto::version_string());
+        return;
+    }
     let cfg_path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| default_config_dir().join("glassesd.toml"));
     let cfg = match Config::load(&cfg_path) {
         Ok(c) => c,

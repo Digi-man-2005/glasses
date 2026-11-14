@@ -132,6 +132,10 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("glassesctl {}", glasses_proto::version_string());
+        return;
+    }
     let offset = match parse_offset(&args) {
         Ok(o) => o,
         Err(e) => {
