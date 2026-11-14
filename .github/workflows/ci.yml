@@ -70,7 +70,8 @@ jobs:
 
   python-sdk:
     name: python SDK (py${{ matrix.python }})
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest (26.04) has no prebuilt Python 3.9, our minimum supported version
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
