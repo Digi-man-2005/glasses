@@ -220,7 +220,7 @@ fn preset_monitors_land_side_by_side_each_with_its_own_source() {
 
 fn overlay_layer() -> Layer {
     let cards = [Card { id: "a".into(), style: CardStyle::Card, title: "Answer".into(), body: "The result is **42**.\n\n- one\n- two".into(), image_b64: None, ttl_ms: None, expires_at: None }];
-    overlay_render::render(&Scene { cards: &cards, focus: Some("a"), toasts: &[], capturing: &["display:0".to_string()], notice: None }, EYE.w, EYE.h)
+    overlay_render::render(&Scene { cards: &cards, focus: Some("a"), toasts: &[], capturing: &["display:0".to_string()], notice: None, outline: None }, EYE.w, EYE.h)
 }
 
 #[test]

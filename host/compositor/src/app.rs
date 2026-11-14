@@ -1,17 +1,22 @@
 //! The compositor window: borderless full-screen on a chosen display, or a normal preview
 //! window showing both eyes side by side. Follows glassesd over its local API.
 
+use crate::burnin::BurnIn;
+use crate::capture::{self, CaptureManager, ExcludeCtx};
 use crate::client::{self, ClientEvent, ClientHandle};
 use crate::frame::FrameStats;
 use crate::geometry::{fit_rect, Eye, EyeSize, Layout};
 use crate::gpu::{GpuContext, Presenter, Renderer};
+use crate::gpu_work::WorkRenderer;
 use crate::keys::{key_action, KeyAction};
 use crate::optics::Optics;
 use crate::patterns::{self, Image, Params};
+use crate::work::WorkState;
 use glasses_proto::EyeOffsets;
 use glassesd::daemon::{CalibView, CompositorCmd};
 use glassesd::mode::RendererPath;
 use glassesd::pattern::Pattern;
+use glassesd::worklayout::{Preset, ScaleMode, SourceSpec, WorkLayout};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +41,17 @@ pub struct Options {
     pub pattern: Option<Pattern>,
     pub exit_after: Option<Duration>,
     pub target_hz: Option<f32>,
+    /// Synthetic displays/windows instead of real capture (demos, tests, Linux until M6).
+    pub fake_capture: bool,
+    /// Without a daemon: show this source on monitor 0 (with --preset / --one-to-one).
+    pub source: Option<SourceSpec>,
+    pub preset: Option<Preset>,
+    pub one_to_one: bool,
+    pub no_burn_in: bool,
+    /// Override the panel horizontal FOV (degrees) when running without a daemon.
+    pub fov_h_deg: Option<f32>,
+    pub request_permission: bool,
+    pub open_permission_settings: bool,
 }
 
 #[derive(Debug)]
@@ -69,6 +85,7 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     ctx: GpuContext,
     renderer: Renderer,
+    work: WorkRenderer,
     presenter: Presenter,
 }
 
@@ -93,6 +110,12 @@ pub struct App {
     started: Instant,
     mods: ModifiersState,
     hidden: bool,
+    state: WorkState,
+    work_mode: bool,
+    /// When the latest overlay update arrived (for the card-update latency).
+    card_pending: Option<Instant>,
+    card_latency: FrameStats,
+    last_capture_report: Instant,
     pub exit_summary: Option<crate::frame::FrameReport>,
 }
 
@@ -119,6 +142,25 @@ impl App {
         let eye = opts.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });
         let mut content = Content::default();
         content.pattern = opts.pattern;
+        if let Some(h) = opts.fov_h_deg {
+            content.fov_h_deg = h;
+        }
+        if opts.no_daemon {
+            // local layout from the command line (the daemon owns this when connected)
+            let mut l = WorkLayout::preset(opts.preset.unwrap_or(Preset::Single));
+            if let Some(src) = &opts.source {
+                l.monitors[0].source = src.clone();
+            }
+            if opts.one_to_one {
+                l.monitors.iter_mut().for_each(|m| m.scale = ScaleMode::OneToOne);
+            }
+            content.layout = l;
+        }
+        let backend: Box<dyn capture::CaptureBackend> = if opts.fake_capture { Box::new(capture::fake::FakeBackend::live().0) } else { capture::platform_backend(std::process::id()) };
+        let now = Instant::now();
+        let mut state = WorkState::new(eye, CaptureManager::new(backend, ExcludeCtx { own_pid: std::process::id(), glasses_displays: vec![] }), if opts.no_burn_in { BurnIn::off() } else { BurnIn::default() }, now);
+        state.set_fov(content.fov_h_deg);
+        state.set_layout(content.layout.clone());
         let client = (!opts.no_daemon).then(|| {
             let p = proxy.clone();
             client::spawn(opts.port, opts.token_file.clone().unwrap_or_else(client::token_path), move |e| {
@@ -146,6 +188,11 @@ impl App {
             started: Instant::now(),
             mods: ModifiersState::empty(),
             hidden: false,
+            state,
+            work_mode: false,
+            card_pending: None,
+            card_latency: FrameStats::new(120, 60.0),
+            last_capture_report: now,
             exit_summary: None,
         })
     }
@@ -179,6 +226,11 @@ impl App {
         } else {
             let m = self.pick_monitor(el).ok_or("no display found")?;
             tracing::info!("full-screen on display {:?} ({}x{})", m.name(), m.size().width, m.size().height);
+            // the display we draw on is the glasses' display: it must never be captured
+            if let Some(id) = native_display_id(&m) {
+                tracing::info!(display_id = id, "this display is excluded from capture (feedback loop)");
+                self.state.capture_mut().exclude_ctx_mut().glasses_displays.push(id);
+            }
             hz = hz.or(m.refresh_rate_millihertz().map(|mh| mh as f32 / 1000.0));
             attrs = attrs.with_decorations(false).with_fullscreen(Some(Fullscreen::Borderless(Some(m))));
         }
@@ -186,6 +238,7 @@ impl App {
             self.stats.set_target_hz(h);
         }
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        protect_window_from_capture(&window);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(el.owned_display_handle())));
         let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let ctx = GpuContext::from_instance(instance, Some(&surface))?;
@@ -207,16 +260,19 @@ impl App {
         };
         surface.configure(&ctx.device, &config);
         let renderer = Renderer::new(ctx.device.clone(), ctx.queue.clone(), self.eye, self.layout(), self.optics());
+        let work = WorkRenderer::new(ctx.device.clone(), ctx.queue.clone(), self.eye);
         let presenter = Presenter::new(&ctx.device, format);
         tracing::info!("surface {:?} {}x{} Fifo (vsync)", format, config.width, config.height);
-        Ok(Gfx { window, surface, config, ctx, renderer, presenter })
+        Ok(Gfx { window, surface, config, ctx, renderer, work, presenter })
     }
 
     fn rebuild_renderer(&mut self) {
         let (eye, layout, optics) = (self.eye, self.layout(), self.optics());
         if let Some(g) = &mut self.gfx {
             g.renderer = Renderer::new(g.ctx.device.clone(), g.ctx.queue.clone(), eye, layout, optics);
+            g.work = WorkRenderer::new(g.ctx.device.clone(), g.ctx.queue.clone(), eye);
         }
+        self.state.set_eye(eye);
         self.images = [Image::black(eye.w, eye.h), Image::black(eye.w, eye.h)];
         self.images_dirty = true;
         self.pacing_prev = None;
@@ -236,6 +292,10 @@ impl App {
                         self.rebuild_renderer();
                     }
                 }
+                self.state.set_fov(self.opts.fov_h_deg.unwrap_or(self.content.fov_h_deg));
+                self.state.set_layout(self.content.layout.clone());
+                self.state.set_focus(self.content.focus);
+                self.state.set_overlay(state.overlay);
                 self.images_dirty = true;
             }
             ClientEvent::Cmd(c) => self.apply(*c),
@@ -272,19 +332,23 @@ impl App {
                 }
             }
             CompositorCmd::Fov { h_deg, .. } => {
-                self.content.fov_h_deg = h_deg;
-                self.images_dirty = true;
+                self.content.fov_h_deg = self.opts.fov_h_deg.unwrap_or(h_deg);
+                self.state.set_fov(self.content.fov_h_deg);
             }
             CompositorCmd::Layout(l) => {
                 self.content.focus = self.content.focus.min(l.monitors.len().saturating_sub(1));
-                self.content.layout = l;
-                self.images_dirty = true;
+                self.content.layout = l.clone();
+                self.state.set_layout(l);
             }
             CompositorCmd::FocusMonitor { index } => {
                 self.content.focus = index as usize;
-                self.images_dirty = true;
+                self.state.set_focus(index as usize);
             }
-            CompositorCmd::Overlay(_) | CompositorCmd::Recentre | CompositorCmd::Orientation(_) => {}
+            CompositorCmd::Overlay(o) => {
+                self.card_pending = Some(Instant::now());
+                self.state.set_overlay(o);
+            }
+            CompositorCmd::Recentre | CompositorCmd::Orientation(_) => {}
         }
     }
 
@@ -332,10 +396,6 @@ impl App {
                 self.pacing_img = None;
                 self.upload_all();
             }
-        } else {
-            // WORK with nothing to show yet (virtual monitors arrive in M3): pure black = see-through
-            self.images = if self.opts.preview { let n = patterns::stepped_out_notice(w, h, "no content yet: press 1-7 for test patterns"); [n.clone(), n] } else { [Image::black(w, h), Image::black(w, h)] };
-            self.upload_all();
         }
         if !pacing {
             self.pacing_prev = None;
@@ -350,11 +410,49 @@ impl App {
         }
     }
 
+    // ─────────── WORK mode ───────────
+
+    fn work_frame(&mut self, now: Instant) {
+        let out = self.state.tick(now);
+        let Some(g) = &mut self.gfx else { return };
+        for (slot, f) in &out.uploads {
+            g.work.upload_source(*slot, f.w, f.h, &f.bgra);
+        }
+        if let Some(l) = &out.overlay {
+            g.work.set_overlay(l);
+        }
+        if out.overlay_cleared {
+            g.work.clear_overlay();
+        }
+        g.work.draw(&g.renderer, &out.plan);
+    }
+
+    fn report_capture(&self) {
+        let Some(c) = &self.client else { return };
+        let mut v = self.state.report();
+        if let Some(r) = self.card_latency.report() {
+            v["card_update_ms"] = json!({"avg": r.avg_ms, "p50": r.p50_ms, "p99": r.p99_ms, "max": r.max_ms, "samples": r.frames, "note": "overlay update received -> frame handed to the display"});
+        }
+        c.call("report_capture", v);
+        if let Some(l) = self.state.latency() {
+            tracing::info!("capture-to-present latency: avg {:.1} ms, p99 {:.1} ms, max {:.1} ms ({} frames)", l.avg_ms, l.p99_ms, l.max_ms, l.frames);
+        }
+    }
+
+    /// Without a daemon the layout is edited locally; with one, the daemon owns it.
+    fn local_layout_edit(&mut self, f: impl FnOnce(&mut WorkLayout)) {
+        let mut l = self.content.layout.clone();
+        f(&mut l);
+        l.preset = l.preset.filter(|p| *p == Preset::from_count(l.monitors.len()));
+        self.content.layout = l.clone();
+        self.state.set_layout(l);
+    }
+
     // ─────────── input ───────────
 
     fn on_key(&mut self, el: &ActiveEventLoop, key: &winit::keyboard::Key) {
         let calibrating = self.content.calibration.is_some();
-        let Some(a) = key_action(key, self.mods.shift_key(), calibrating) else { return };
+        let Some(a) = key_action(key, self.mods.shift_key(), calibrating, self.content.pattern.is_some()) else { return };
         let call = |c: &Option<ClientHandle>, m: &str, p: serde_json::Value| {
             if let Some(c) = c {
                 c.call(m, p)
@@ -391,6 +489,57 @@ impl App {
                 } else {
                     self.content.pattern = Some(next);
                     self.images_dirty = true;
+                }
+            }
+            KeyAction::NextLayout => {
+                if self.client.is_some() {
+                    call(&self.client, "next_layout", json!({}));
+                } else {
+                    let cur = self.content.layout.preset.unwrap_or_else(|| Preset::from_count(self.content.layout.monitors.len()));
+                    let next = self.content.layout.with_preset_keeping_assignments(cur.next());
+                    self.content.layout = next.clone();
+                    self.state.set_layout(next);
+                }
+            }
+            KeyAction::FocusPrev | KeyAction::FocusNext => {
+                let n = self.content.layout.monitors.len().max(1);
+                let cur = self.content.focus;
+                let next = if a == KeyAction::FocusNext { (cur + 1) % n } else { (cur + n - 1) % n };
+                if self.client.is_some() {
+                    call(&self.client, "set_focus", json!({"monitor": next}));
+                } else {
+                    self.content.focus = next;
+                    self.state.set_focus(next);
+                }
+            }
+            KeyAction::ToggleScale => {
+                let i = self.content.focus;
+                let mode = match self.content.layout.monitors.get(i).map(|m| m.scale) {
+                    Some(ScaleMode::OneToOne) => ScaleMode::Fit,
+                    _ => ScaleMode::OneToOne,
+                };
+                tracing::info!(monitor = i, ?mode, "scale mode");
+                if self.client.is_some() {
+                    call(&self.client, "set_scale_mode", json!({"monitor": i, "mode": mode}));
+                } else {
+                    self.local_layout_edit(|l| {
+                        if let Some(m) = l.monitors.get_mut(i) {
+                            m.scale = mode;
+                        }
+                    });
+                }
+            }
+            KeyAction::Pan(dx, dy) => {
+                let i = self.content.focus;
+                if self.client.is_some() {
+                    call(&self.client, "pan_monitor", json!({"monitor": i, "dx": dx, "dy": dy}));
+                } else {
+                    self.local_layout_edit(|l| {
+                        if let Some(m) = l.monitors.get_mut(i) {
+                            m.pan_x += dx;
+                            m.pan_y += dy;
+                        }
+                    });
                 }
             }
             KeyAction::StartCalibration => call(&self.client, "start_calibration", json!({})),
@@ -434,7 +583,12 @@ impl App {
                 return;
             }
         }
-        self.refresh_images();
+        self.work_mode = !self.stepped_out() && self.content.calibration.is_none() && self.content.pattern.is_none();
+        if self.work_mode {
+            self.work_frame(now);
+        } else {
+            self.refresh_images();
+        }
         let (layout, offsets, software) = (self.layout(), self.content.offsets.clone(), self.content.software_offsets);
         let preview = self.opts.preview;
         let Some(g) = &mut self.gfx else { return };
@@ -465,6 +619,11 @@ impl App {
         g.window.pre_present_notify();
         g.ctx.queue.present(frame);
         self.frame_no += 1;
+        let shown = Instant::now();
+        self.state.frame_presented(shown);
+        if let Some(t) = self.card_pending.take() {
+            self.card_latency.record((shown - t).as_secs_f32() * 1000.0);
+        }
 
         if self.last_report.elapsed() >= Duration::from_secs(2) {
             self.last_report = Instant::now();
@@ -474,6 +633,10 @@ impl App {
                     c.call("report_frame_stats", json!({"frames": r.frames, "avg_ms": r.avg_ms, "p50_ms": r.p50_ms, "p99_ms": r.p99_ms, "max_ms": r.max_ms, "missed": r.missed, "fps": r.fps, "target_hz": self.stats.target_hz(), "window": if preview { "preview" } else { "fullscreen" }}));
                 }
             }
+        }
+        if self.last_capture_report.elapsed() >= Duration::from_secs(2) {
+            self.last_capture_report = Instant::now();
+            self.report_capture();
         }
         if preview && self.last_title.elapsed() >= Duration::from_millis(500) {
             self.last_title = Instant::now();
@@ -546,7 +709,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // key repeat: only nudges repeat (hold an arrow to move)
                 let key = event.logical_key.clone();
                 if self.content.calibration.is_some() {
-                    if let Some(KeyAction::Nudge(..)) = key_action(&key, self.mods.shift_key(), true) {
+                    if let Some(KeyAction::Nudge(..)) = key_action(&key, self.mods.shift_key(), true, false) {
                         self.on_key(el, &key);
                     }
                 }
@@ -561,5 +724,45 @@ impl ApplicationHandler<UserEvent> for App {
             g.window.request_redraw();
         }
         let _ = &self.proxy;
+    }
+}
+
+/// The OS display id of a winit monitor, in the capture backend's id space.
+fn native_display_id(m: &winit::monitor::MonitorHandle) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        Some(m.native_id() as u64)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use winit::platform::windows::MonitorHandleExtWindows;
+        Some(m.hmonitor() as usize as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// Windows Graphics Capture cannot exclude windows from a display capture, so our own window
+/// opts out of capture (otherwise a captured display would contain the preview of itself).
+/// macOS excludes our windows in the capture filter instead.
+fn protect_window_from_capture(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = window.window_handle() {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                if let Err(e) = capture::exclude_hwnd_from_capture(w.hwnd.get()) {
+                    tracing::warn!("could not exclude the compositor window from capture: {e}");
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
     }
 }

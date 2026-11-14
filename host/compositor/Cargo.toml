@@ -40,3 +40,4 @@ screencapturekit = { version = "=11.1.2", features = ["macos_14_0"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "=2.0.1"
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

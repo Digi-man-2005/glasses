@@ -758,6 +758,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wgpu",
+ "windows",
  "windows-capture",
  "winit",
 ]

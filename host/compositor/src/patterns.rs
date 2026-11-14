@@ -161,7 +161,8 @@ pub fn draw_text_face(img: &mut impl Canvas, x: i32, y: i32, px: f32, s: &str, c
     let baseline = y + line.ascent.round() as i32;
     let mut pen = x;
     for ch in s.chars() {
-        let (m, cov) = f.rasterize(ch, px);
+        let g = glyph(f, face, ch, px);
+        let (m, cov) = (&g.0, &g.1);
         let gx = pen + m.xmin;
         let gy = baseline - m.height as i32 - m.ymin;
         for row in 0..m.height {
@@ -174,6 +175,19 @@ pub fn draw_text_face(img: &mut impl Canvas, x: i32, y: i32, px: f32, s: &str, c
         pen += m.advance_width.round() as i32;
     }
     pen - x
+}
+
+type Glyph = std::rc::Rc<(fontdue::Metrics, Vec<u8>)>;
+
+/// Rasterise once per (character, face, size): text is redrawn often and rasterising is the
+/// expensive part.
+fn glyph(f: &fontdue::Font, face: Face, ch: char, px: f32) -> Glyph {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(char, u8, u32), Glyph>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| c.borrow_mut().entry((ch, face as u8, px.to_bits())).or_insert_with(|| std::rc::Rc::new(f.rasterize(ch, px))).clone())
 }
 
 /// Cell width of the monospace font at `px` (all faces share it).

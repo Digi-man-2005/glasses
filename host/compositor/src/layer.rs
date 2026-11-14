@@ -51,8 +51,17 @@ impl Layer {
     /// Filled rounded rectangle with a 1 px border (anti-aliased corners).
     pub fn rounded_box(&mut self, r: Rect, radius: i32, fill: Rgb, fill_alpha: u8, border: Rgb, border_alpha: u8) {
         let rad = radius.max(0) as f32;
+        let ri = radius.max(0) + 1;
         for y in r.y.max(0)..(r.y + r.h as i32).min(self.h as i32) {
             for x in r.x.max(0)..(r.x + r.w as i32).min(self.w as i32) {
+                let (px, py) = (x - r.x, y - r.y);
+                // fast path: well inside the box (away from the border and the corners) is plain fill
+                let near_edge = px < 1 || py < 1 || px >= r.w as i32 - 1 || py >= r.h as i32 - 1;
+                let in_corner = (px < ri || px >= r.w as i32 - ri) && (py < ri || py >= r.h as i32 - ri);
+                if !near_edge && !in_corner {
+                    self.over(x, y, fill, fill_alpha);
+                    continue;
+                }
                 let cov = rounded_coverage(x - r.x, y - r.y, r.w as i32, r.h as i32, rad);
                 if cov <= 0.0 {
                     continue;

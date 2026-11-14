@@ -40,6 +40,8 @@ pub struct Scene<'a> {
     /// What is being captured right now (empty = nothing, no indicator).
     pub capturing: &'a [String],
     pub notice: Option<&'a Notice>,
+    /// Thin outline around the focused virtual monitor (only with more than one monitor).
+    pub outline: Option<Rect>,
 }
 
 pub fn card_width(w: u32) -> i32 {
@@ -132,6 +134,14 @@ pub fn render(scene: &Scene, w: u32, h: u32) -> Layer {
     let mut layer = Layer::transparent(w, h);
     let cw = card_width(w);
 
+    if let Some(o) = scene.outline {
+        let r = Rect { x: o.x - 3, y: o.y - 3, w: o.w + 6, h: o.h + 6 };
+        layer.rounded_box(Rect { x: r.x, y: r.y, w: r.w, h: 2 }, 0, [90, 140, 220], 170, [90, 140, 220], 170);
+        layer.fill_rect(Rect { x: r.x, y: r.y + r.h as i32 - 2, w: r.w, h: 2 }, [90, 140, 220], 170);
+        layer.fill_rect(Rect { x: r.x, y: r.y, w: 2, h: r.h }, [90, 140, 220], 170);
+        layer.fill_rect(Rect { x: r.x + r.w as i32 - 2, y: r.y, w: 2, h: r.h }, [90, 140, 220], 170);
+    }
+
     // capture indicator (top-left): always visible while anything is being captured
     if !scene.capturing.is_empty() {
         let label = format!("CAPTURING  {}", scene.capturing.join("  "));
@@ -217,7 +227,7 @@ mod tests {
     }
 
     fn scene<'a>(cards: &'a [Card], toasts: &'a [Toast], capturing: &'a [String]) -> Scene<'a> {
-        Scene { cards, focus: None, toasts, capturing, notice: None }
+        Scene { cards, focus: None, toasts, capturing, notice: None, outline: None }
     }
 
     fn lit_in(l: &Layer, r: Rect) -> usize {
