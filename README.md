@@ -11,9 +11,10 @@ Two setups:
 - **STANDALONE**: plugged into a console through an HDMI-to-USB-C dock, no host software; ring and button
   still control dimming, brightness, 2D/side-by-side and sleep.
 
-**Status:** M1 and M2 done (protocol, simulator, daemon, firmware skeleton, compositor, test patterns, calibration);
-M3 in review (WORK mode: capture, virtual monitors, overlay, Python SDK). Nothing has run on real glasses yet.
-Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See `docs/architecture.md`.
+**Status:** M1-M5 are done and merged (protocol, simulator, daemon, compositor, WORK mode, GAME mode with the 3DoF anchor, safe display
+control, STANDALONE console mode, the ring, flash store); M6 (burn-in for the monitors, thermal handling, Linux, packaging) is in progress.
+**Nothing has run on real glasses yet**: the panel, bridge and dimming drivers are stubs (`TODO(datasheet)`); the ESP32-S3 board, the BNO086 and the ring
+are being brought up with `docs/bringup.md`. See `docs/architecture.md` and the user guide, `docs/user-guide.md`.
 
 ## Layout
 
@@ -27,9 +28,15 @@ Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See
 | `host/compositor/` | `glasses-compositor`: side-by-side renderer, preview window, test patterns, optics hook |
 | `tools/calibration/`, `tools/optics/` | `glasses-calibrate` alignment tool; optics files (identity + TEST warp) |
 | `sdk/python/` | async Python client + examples (assistant card, ticker, mode toggle) |
+| `common/ring_core/` | portable C shared by the glasses firmware and the ring firmware (ring protocol, gestures) |
+| `packaging/` | macOS app/dmg, Windows installer, Linux tarball scripts (`docs/packaging.md`) |
 | `sdk/ts/` | planned |
 
-## Build and test (macOS, Windows)
+## Install
+
+See `docs/user-guide.md` and `docs/packaging.md`. From source:
+
+## Build and test (macOS, Windows, Linux)
 
 ```sh
 cargo build --workspace

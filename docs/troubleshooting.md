@@ -12,3 +12,8 @@
 | Some console content is black | HDCP is handled by the dock and bridge hardware, not software; use an HDCP-capable dock. |
 | `idf.py` says "cmake must be available" | `python $IDF_PATH/tools/idf_tools.py install cmake ninja`, then re-run `export.sh`. |
 | ESP-IDF says `ruamel.yaml.clib` not found | Python 3.9 `importlib.metadata` vs newer wheel naming: `pip install ruamel.yaml.clib==0.2.12` in the IDF Python env. |
+| The display went dark by itself | Burn-in idle policy (no input and no changing picture for 10 min dims, 30 min blanks in WORK): any input wakes it, `glassesctl focus on` pauses it. |
+| Brightness dropped / "Warm" strip | The glasses are warm and lowered their brightness; see `docs/thermal.md`. `glassesctl thermal` shows the temperature. |
+| `glassesctl focus on` says "monitor must be a number" | You are on an older build: focus mode needs 0.6 or later. |
+| Screen Recording asked again after a rebuild (macOS) | Ad-hoc signed build: use a stable identity (`docs/packaging.md`). |
+| `Ring pairing failed: pairing window is closed` | Hold the glasses button 5 s first (60 s window), then pair the ring. |

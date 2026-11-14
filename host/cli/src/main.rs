@@ -67,13 +67,13 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["layout", "next"] => ("next_layout".into(), json!({})),
         ["layout", "previous"] => ("previous_layout".into(), json!({})),
         ["layout", p @ ("single" | "two" | "three")] => ("set_work_layout".into(), json!({"preset": p})),
+        ["focus", s @ ("on" | "off")] => ("set_focus_mode".into(), json!({"enabled": *s == "on"})),
+        ["focus", "toggle"] => ("toggle_focus_mode".into(), json!({})),
         ["focus", m] => ("set_focus".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
         ["source", m, spec] => ("set_source".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "source": spec})),
         ["scale", mode @ ("fit" | "1:1")] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }})),
         ["scale", mode @ ("fit" | "1:1"), m] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }, "monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
         ["pan", m, dx, dy] => ("pan_monitor".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "dx": dx.parse::<i32>().map_err(|_| "dx must be an integer")?, "dy": dy.parse::<i32>().map_err(|_| "dy must be an integer")?})),
-        ["focus", s @ ("on" | "off")] => ("set_focus_mode".into(), json!({"enabled": *s == "on"})),
-        ["focus", "toggle"] => ("toggle_focus_mode".into(), json!({})),
         ["burn-in"] => ("get_burn_in".into(), json!({})),
         ["thermal"] => ("get_thermal".into(), json!({})),
         ["ring"] => ("get_ring".into(), json!({})),
@@ -243,4 +243,32 @@ async fn main() {
     }
     eprintln!("connection closed before a reply");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b(s: &str) -> Result<Option<(String, Value)>, String> {
+        build(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn focus_mode_and_focus_monitor_do_not_shadow_each_other() {
+        assert_eq!(b("focus on").unwrap().unwrap(), ("set_focus_mode".into(), json!({"enabled": true})));
+        assert_eq!(b("focus off").unwrap().unwrap(), ("set_focus_mode".into(), json!({"enabled": false})));
+        assert_eq!(b("focus toggle").unwrap().unwrap().0, "toggle_focus_mode");
+        assert_eq!(b("focus 1").unwrap().unwrap(), ("set_focus".into(), json!({"monitor": 1})));
+        assert!(b("focus banana").is_err());
+    }
+
+    #[test]
+    fn the_newer_commands_map_to_their_methods() {
+        for (cmd, method) in [("thermal", "get_thermal"), ("burn-in", "get_burn_in"), ("ring", "get_ring"), ("ring pair", "ring_pairing"), ("ring forget", "forget_ring"), ("ring hid", "get_hid_map"), ("display", "get_displays"), ("display restore", "restore_display")] {
+            assert_eq!(b(cmd).unwrap().unwrap().0, method, "{cmd}");
+        }
+        assert_eq!(b("ring map tap sleep_wake").unwrap().unwrap(), ("set_ring_mapping".into(), json!({"kind": 0, "action": 5})));
+        assert!(b("ring map nope sleep_wake").is_err());
+        assert_eq!(b("ring learn swipe_up").unwrap().unwrap(), ("ring_learn".into(), json!({"target": "swipe_up"})));
+    }
 }
