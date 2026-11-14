@@ -112,7 +112,8 @@ mod tests {
         if std::env::var("UPDATE_VECTORS").is_ok() {
             std::fs::write(path, &want).unwrap();
         }
-        let have = std::fs::read_to_string(path).expect("vectors.json missing; run with UPDATE_VECTORS=1");
+        // tolerate CRLF from a Windows checkout without .gitattributes
+        let have = std::fs::read_to_string(path).expect("vectors.json missing; run with UPDATE_VECTORS=1").replace("\r\n", "\n");
         assert_eq!(have, want, "vectors.json stale; run UPDATE_VECTORS=1 cargo test -p glasses-proto");
     }
 }

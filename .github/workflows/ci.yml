@@ -21,7 +21,7 @@ jobs:
       - name: Build (hardware transports on)
         run: cargo build --workspace --all-targets
       - name: Test (protocol, daemon, simulator integration)
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Build simulator-only daemon
         run: cargo build -p glassesd --no-default-features
       - name: Shared vectors are current

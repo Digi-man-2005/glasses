@@ -1,0 +1,11 @@
+# Byte-exact files: never let git rewrite line endings (Windows checkouts default to CRLF).
+* text=auto
+*.json text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
