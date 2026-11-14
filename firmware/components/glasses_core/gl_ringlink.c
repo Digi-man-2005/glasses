@@ -127,11 +127,13 @@ bool gl_ringlink_take_notice(gl_ringlink_t *l, gl_ringstatus_t *out) {
 }
 
 const char *gl_ringlink_text(const gl_ringstatus_t *s, char *buf, unsigned cap) {
-    static const char *why[] = {"", "no ring found in time", "authentication failed", "pairing window is closed", "ring protocol version not supported", "bond lost"};
+    static const char *why[] = {"", "no ring found in time", "authentication failed", "pairing window is closed", "ring protocol version not supported", "bond lost", "the remote table is full"};
     buf[0] = 0;
     switch (s->state) {
     case GL_RS_PAIRED: snprintf(buf, cap, "Ring paired: %s", s->name); break;
-    case GL_RS_PAIR_FAILED: snprintf(buf, cap, "Ring pairing failed: %s", s->reason < 6 ? why[s->reason] : "error"); break;
+    case GL_RS_PAIR_FAILED: snprintf(buf, cap, "Ring pairing failed: %s", s->reason < 7 ? why[s->reason] : "error"); break;
+    case GL_RS_HID_LEARNED: snprintf(buf, cap, "Remote learned: %s", s->name); break;
+    case GL_RS_HID_LEARN_FAILED: snprintf(buf, cap, "Remote learn failed: %s", s->reason < 7 ? why[s->reason] : "error"); break;
     case GL_RS_FORGOTTEN: snprintf(buf, cap, "Ring forgotten"); break;
     case GL_RS_INCOMPATIBLE: snprintf(buf, cap, "Ring not supported (protocol version)"); break;
     case GL_RS_PAIRING_OPEN: snprintf(buf, cap, "Ring pairing open (%us)", (unsigned)s->window_s); break;

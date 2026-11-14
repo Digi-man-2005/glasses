@@ -247,3 +247,39 @@ async fn after_the_host_vanishes_the_glasses_handle_the_ring_themselves_exactly_
     assert!(acts.len() >= 2, "{acts:?}");
     let _ = std::fs::remove_dir_all(&r.dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hid_remote_can_be_learned_and_used_through_the_daemon() {
+    let r = rig("hid", "").await;
+    // a second connection plays the BLE side: its reports reach the daemon as events, like the firmware's would
+    let remote = glassesd::device::DeviceClient::connect(tokio::net::TcpStream::connect(r.sim.addr).await.unwrap()).await.unwrap();
+    r.d.ring_learn(1).await.unwrap(); // the next key becomes "swipe up"
+    remote.call(Request::SimHidReport(vec![0xE9, 0x00])).await.unwrap();
+    remote.call(Request::SimHidReport(vec![0x00, 0x00])).await.unwrap();
+    let mut seen = vec![];
+    let t = Instant::now();
+    while !seen.iter().any(|x: &String| x == "Remote learned: 0CE9>swipe up") && t.elapsed() < Duration::from_secs(3) {
+        r.toast_texts(&mut seen).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen.iter().any(|x| x == "Remote learned: 0CE9>swipe up"), "{seen:?}");
+    assert_eq!(r.d.hid_map().await.unwrap(), vec![(0x0CE9, 1)]);
+    // the learned key now acts like a swipe: forwarded to the host, which moves the focus
+    let mut ev = r.d.subscribe();
+    remote.call(Request::SimHidReport(vec![0xE9, 0x00])).await.unwrap();
+    let t = Instant::now();
+    let mut got = false;
+    while !got && t.elapsed() < Duration::from_secs(3) {
+        while let Ok(e) = ev.try_recv() {
+            if e.method == "ring_event" && e.params["kind"] == "swipe_next" {
+                got = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(got, "the learned key produced a swipe event on the host");
+    assert!(r.d.ring_learn(9).await.is_err());
+    r.d.clear_hid_map().await.unwrap();
+    assert!(r.d.hid_map().await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&r.dir);
+}

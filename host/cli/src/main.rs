@@ -76,6 +76,9 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["ring", "pair"] => ("ring_pairing".into(), json!({"open": true})),
         ["ring", "stop"] => ("ring_pairing".into(), json!({"open": false})),
         ["ring", "forget"] => ("forget_ring".into(), json!({})),
+        ["ring", "learn", t @ ("button" | "swipe_up" | "swipe_down" | "cancel")] => ("ring_learn".into(), json!({"target": t})),
+        ["ring", "hid"] => ("get_hid_map".into(), json!({})),
+        ["ring", "hid", "clear"] => ("clear_hid_map".into(), json!({})),
         ["ring", "map"] => ("get_ring_mapping".into(), json!({})),
         ["ring", "map", k, a] => {
             let kinds = ["tap", "double_tap", "long_press", "swipe_next", "swipe_prev", "long_release", "press_down", "press_up"];

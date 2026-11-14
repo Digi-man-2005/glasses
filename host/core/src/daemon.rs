@@ -561,6 +561,8 @@ impl Daemon {
             RingState::Forgotten => Some("Ring forgotten".into()),
             RingState::Incompatible => Some("Ring not supported (protocol version)".into()),
             RingState::PairingOpen => Some(format!("Ring pairing open ({} s)", s.window_s)),
+            RingState::HidLearned => Some(format!("Remote learned: {}", s.name)),
+            RingState::HidLearnFailed => Some(format!("Remote learn failed: {}", if s.reason == ring_reason::TABLE_FULL { "the remote table is full" } else { "no key pressed in time" })),
             _ => None,
         }
     }
@@ -611,6 +613,24 @@ impl Daemon {
         let d = self.device().await?;
         d.call(Request::SetRingMapping { kind, action }).await?;
         self.get_ring_mapping().await
+    }
+
+    /// HID fallback: bind the next key pressed on a bonded remote to `target` (0 button, 1 swipe up, 2 swipe down; 255 cancels).
+    pub async fn ring_learn(&self, target: u8) -> Result<(), RpcError> {
+        self.device().await?.call(Request::RingLearn { target }).await?;
+        Ok(())
+    }
+
+    pub async fn hid_map(&self) -> Result<Vec<(u16, u8)>, RpcError> {
+        match self.device().await?.call(Request::GetHidMap).await? {
+            ResponseBody::HidMap(m) => Ok(m),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    pub async fn clear_hid_map(&self) -> Result<(), RpcError> {
+        self.device().await?.call(Request::ClearHidMap).await?;
+        Ok(())
     }
 
     pub async fn get_ring_mapping(&self) -> Result<Vec<u8>, RpcError> {

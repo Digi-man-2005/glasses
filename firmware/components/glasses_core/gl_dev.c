@@ -1,4 +1,5 @@
 #include "gl_dev.h"
+#include <stdio.h>
 #include <string.h>
 
 static const uint16_t DIM_STEPS[4] = {0, 333, 666, 1000};
@@ -113,6 +114,10 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
         }
     }
     gl_ringlink_init(&d->ring);
+    {
+        rc_config_t rcfg; rc_config_defaults(&rcfg);
+        gl_hid_init(&d->hid_in, &rcfg);
+    }
     if (d->drv.store.load_settings) {
         gl_settings_t bs;
         if (d->drv.store.load_settings(d->drv.store.ctx, &bs) == 0 && bs.bond_present) {
@@ -346,7 +351,58 @@ void gl_dev_ring_forget(gl_dev_t *d, uint32_t now) {
     gl_ringlink_forget(&d->ring, now);
     d->ring_connected = false;
     gl_dev_ring_link_reset(d);
+    gl_hid_reset(&d->hid_in);
     ring_notices(d, now);
+}
+
+/* ---- HID fallback glue ---- */
+void gl_dev_hid_report(gl_dev_t *d, uint32_t now, const uint8_t *data, size_t len) {
+    d->last_now = now;
+    gl_hid_report(&d->hid_in, d, now, data, len);
+}
+
+void gl_dev_hid_learn(gl_dev_t *d, uint32_t now, int target) {
+    d->last_now = now;
+    gl_hid_learn(&d->hid_in, target, now);
+}
+
+static const char *HID_TARGET_NAMES[] = {"button", "swipe up", "swipe down"};
+
+void gl_dev_hid_learned(gl_dev_t *d, uint32_t now, uint16_t usage, uint8_t target) {
+    int slot = -1;
+    for (uint8_t i = 0; i < d->hid_n; i++) if (d->hid[i].usage == usage) slot = i; /* rebinding replaces */
+    if (slot < 0) {
+        if (d->hid_n >= GL_HID_MAP_MAX) { gl_dev_hid_learn_failed(d, now, GL_RR_TABLE_FULL); return; }
+        slot = d->hid_n++;
+    }
+    d->hid[slot].usage = usage;
+    d->hid[slot].target = target;
+    mark_dirty(d);
+    gl_ringstatus_t s;
+    memset(&s, 0, sizeof s);
+    s.state = GL_RS_HID_LEARNED;
+    s.battery = d->ring.battery;
+    snprintf(s.name, sizeof s.name, "%04X>%s", usage, target < 3 ? HID_TARGET_NAMES[target] : "?");
+    s.name[GL_RING_NAME_MAX] = 0;
+    emit_ring_status(d, &s);
+    fb_start(d, FB_OK, now);
+}
+
+void gl_dev_hid_learn_failed(gl_dev_t *d, uint32_t now, uint8_t reason) {
+    gl_ringstatus_t s;
+    memset(&s, 0, sizeof s);
+    s.state = GL_RS_HID_LEARN_FAILED;
+    s.reason = reason;
+    s.battery = d->ring.battery;
+    emit_ring_status(d, &s);
+    fb_start(d, FB_FAIL, now);
+}
+
+void gl_dev_hid_clear(gl_dev_t *d) {
+    d->hid_n = 0;
+    memset(d->hid, 0, sizeof d->hid);
+    gl_hid_reset(&d->hid_in);
+    mark_dirty(d);
 }
 
 void gl_dev_button_level(gl_dev_t *d, uint32_t now, bool down) {
@@ -410,6 +466,7 @@ void gl_dev_tick(gl_dev_t *d, uint32_t now) {
     }
     check_lease(d, now);
     gl_ringlink_tick(&d->ring, now);
+    gl_hid_tick(&d->hid_in, d, now);
     ring_notices(d, now);
     fb_tick(d, now);
     if (d->drv.temp.read_temp_x10) {
@@ -572,6 +629,17 @@ void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *re
         memcpy(p, d->mapping, GL_RING_KINDS);
         p += GL_RING_KINDS;
         break;
+    case GL_MSG_RING_LEARN:
+        LEN(1);
+        if (a[0] != 255 && a[0] > GL_HID_SWIPE_DOWN) { st = GL_ST_BAD_ARG; break; }
+        gl_dev_hid_learn(d, now, a[0] == 255 ? -1 : (int)a[0]);
+        break;
+    case GL_MSG_GET_HID_MAP:
+        LEN(0);
+        *p++ = d->hid_n;
+        for (uint8_t i = 0; i < d->hid_n; i++) { w16(&p, d->hid[i].usage); *p++ = d->hid[i].target; }
+        break;
+    case GL_MSG_CLEAR_HID_MAP: LEN(0); gl_dev_hid_clear(d); break;
     case GL_MSG_HOST_CLAIM:
         LEN(2);
         if (r16(a) == 0) release_host(d);

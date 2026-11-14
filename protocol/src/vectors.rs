@@ -136,6 +136,9 @@ pub fn generate() -> Value {
         ("get_ring", Request::GetRing),
         ("set_ring_mapping", Request::SetRingMapping { kind: 6, action: 5 }),
         ("get_ring_mapping", Request::GetRingMapping),
+        ("ring_learn", Request::RingLearn { target: 1 }),
+        ("get_hid_map", Request::GetHidMap),
+        ("clear_hid_map", Request::ClearHidMap),
     ];
     let frames: Vec<Value> = reqs
         .iter()
@@ -161,6 +164,7 @@ pub fn generate() -> Value {
         {"name": "get_calibration", "msg": id::GET_CALIBRATION, "wire": resp(id::GET_CALIBRATION, ResponseBody::Calibration(Box::new(calib.clone())))},
         {"name": "get_ring", "msg": id::GET_RING, "wire": resp(id::GET_RING, ResponseBody::Ring(RingStatus { state: RingState::Connected, battery: Some(87), reason: 0, window_s: 0, name: "Ring-7".into() }))},
         {"name": "get_ring_mapping", "msg": id::GET_RING_MAPPING, "wire": resp(id::GET_RING_MAPPING, ResponseBody::RingMapping(vec![1, 2, 5, 3, 4, 0, 0, 0]))},
+        {"name": "get_hid_map", "msg": id::GET_HID_MAP, "wire": resp(id::GET_HID_MAP, ResponseBody::HidMap(vec![(0x0CCD, 0), (0x0CE9, 1)]))},
     ]);
     json!({
         "crc16_check": {"input_ascii": "123456789", "crc": 0x29B1},

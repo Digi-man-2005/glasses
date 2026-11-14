@@ -146,6 +146,18 @@
     {
       "name": "get_ring_mapping",
       "wire": "0201021402150101032acd00"
+    },
+    {
+      "name": "ring_learn",
+      "wire": "02010215021602010401435300"
+    },
+    {
+      "name": "get_hid_map",
+      "wire": "02010216021701010302ab00"
+    },
+    {
+      "name": "clear_hid_map",
+      "wire": "0201021702180101034c3a00"
     }
   ],
   "response_frames": [
@@ -173,6 +185,11 @@
       "msg": 20,
       "name": "get_ring_mapping",
       "wire": "040101140201020a01070801020503040101036e0900"
+    },
+    {
+      "msg": 22,
+      "name": "get_hid_map",
+      "wire": "0401011602010208010402cd0c06e90c012b9800"
     }
   ]
 }

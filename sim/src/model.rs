@@ -103,6 +103,10 @@ pub struct DeviceModel {
     cfg: ModelConfig,
     pub mapping: RingMapping,
     pub ring: RingLink,
+    /// HID fallback (simplified model: a button usage acts as press-down / press-up / press, no timing)
+    pub hid_map: Vec<(u16, u8)>,
+    pub hid_learn: Option<u8>,
+    hid_down: Vec<u16>,
     mode: Mode,
     brightness_req: u16,
     dimming: u16,
@@ -138,6 +142,9 @@ impl DeviceModel {
             cfg,
             mapping: RingMapping::default(),
             ring: RingLink::default(),
+            hid_map: vec![],
+            hid_learn: None,
+            hid_down: vec![],
             mode: Mode::Game, // STANDALONE default
             brightness_req: 800,
             dimming: 0,
@@ -363,6 +370,19 @@ impl DeviceModel {
                 _ => (Status::BadArg, B::Empty, vec![]),
             },
             Request::GetRingMapping => ok(B::RingMapping(self.mapping.0.iter().map(|a| a.id()).collect())),
+            Request::RingLearn { target } => {
+                if target != 255 && target > 2 {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.hid_learn = if target == 255 { None } else { Some(target) };
+                ok(B::Empty)
+            }
+            Request::GetHidMap => ok(B::HidMap(self.hid_map.clone())),
+            Request::ClearHidMap => {
+                self.hid_map.clear();
+                ok(B::Empty)
+            }
+            Request::SimHidReport(bytes) => (Status::Ok, B::Empty, self.hid_report(now_ms, &bytes)),
             Request::SimRingPacket(bytes) => match glasses_proto::ring::EventPacket::decode(&bytes) {
                 Ok(p) => (Status::Ok, B::Empty, self.ring_packet(now_ms, p)),
                 Err(_) => (Status::BadArg, B::Empty, vec![]),
@@ -474,6 +494,45 @@ impl DeviceModel {
         }
         self.ring.seq = Some(p.seq);
         self.ring_input(now_ms, p.kind.to_glasses())
+    }
+
+    /// One HID input report from a bonded remote (8 bytes keyboard, 2 bytes consumer usage).
+    pub fn hid_report(&mut self, now_ms: u64, d: &[u8]) -> Vec<Event> {
+        let mut cur: Vec<u16> = vec![];
+        if d.len() == 8 {
+            cur.extend(d[2..8].iter().filter(|k| **k > 3).map(|k| 0x0700 | *k as u16));
+        } else if d.len() == 2 {
+            let u = u16::from_le_bytes([d[0], d[1]]);
+            if u != 0 && u < 0x0400 {
+                cur.push(0x0C00 + u);
+            }
+        } else {
+            return vec![];
+        }
+        let mut out = vec![];
+        let prev = std::mem::replace(&mut self.hid_down, cur.clone());
+        for u in cur.iter().filter(|u| !prev.contains(u)) {
+            if let Some(t) = self.hid_learn.take() {
+                self.hid_map.retain(|(x, _)| x != u);
+                self.hid_map.push((*u, t));
+                let tn = ["button", "swipe up", "swipe down"][t as usize];
+                out.push(Event::RingStatus(RingStatus { state: RingState::HidLearned, battery: None, reason: 0, window_s: 0, name: format!("{u:04X}>{tn}") }));
+                continue;
+            }
+            match self.hid_map.iter().find(|(x, _)| x == u).map(|(_, t)| *t) {
+                Some(0) => out.extend(self.ring_input(now_ms, RingKind::PressDown)),
+                Some(1) => out.extend(self.ring_input(now_ms, RingKind::SwipeNext)),
+                Some(2) => out.extend(self.ring_input(now_ms, RingKind::SwipePrev)),
+                _ => {}
+            }
+        }
+        for u in prev.iter().filter(|u| !cur.contains(u)) {
+            if self.hid_map.iter().any(|(x, t)| x == u && *t == 0) {
+                out.extend(self.ring_input(now_ms, RingKind::PressUp));
+                out.extend(self.ring_input(now_ms, RingKind::Tap));
+            }
+        }
+        out
     }
 
     /// The remote end of the link (tests/console): 0 disconnect, 1 connect (bonded), 2 try to pair,

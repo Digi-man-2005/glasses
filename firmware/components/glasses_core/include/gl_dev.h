@@ -6,6 +6,7 @@
 #include "gl_calib.h"
 #include "rc_proto.h"
 #include "gl_ringlink.h"
+#include "gl_hid.h"
 #include "gl_drivers.h"
 #include "gl_frame.h"
 
@@ -23,6 +24,7 @@ enum {
     GL_MSG_SET_VIDEO_FORMAT, GL_MSG_SET_REFRESH_HINT, GL_MSG_SET_EYE_OFFSETS, GL_MSG_GET_CALIBRATION, GL_MSG_IMU_ENABLE,
     GL_MSG_IMU_RECENTRE, GL_MSG_SET_CALIBRATION, GL_MSG_SAVE_CALIBRATION, GL_MSG_HOST_CLAIM,
     GL_MSG_RING_PAIRING, GL_MSG_RING_FORGET, GL_MSG_GET_RING, GL_MSG_SET_RING_MAPPING, GL_MSG_GET_RING_MAPPING,
+    GL_MSG_RING_LEARN, GL_MSG_GET_HID_MAP, GL_MSG_CLEAR_HID_MAP,
     GL_EV_BUTTON = 0x0101, GL_EV_THERMAL = 0x0102, GL_EV_FAULT = 0x0103, GL_EV_VIDEO_FORMAT = 0x0104, GL_EV_RING = 0x0105,
     GL_EV_RING_STATUS = 0x0107
 };
@@ -72,6 +74,7 @@ struct gl_dev {
     uint8_t mapping[GL_RING_KINDS]; /* GL_ACT_*; flash-backed */
     gl_hid_entry_t hid[GL_HID_MAP_MAX]; /* learned HID usage -> input table (flash-backed) */
     uint8_t hid_n;
+    gl_hid_t hid_in;                    /* HID-over-GATT adapter state */
     gl_ringlink_t ring;             /* bonded ring, pairing window, link state */
     uint8_t fb_pattern, fb_step;    /* non-blocking brightness-pulse feedback (STANDALONE, no OSD) */
     uint32_t fb_next;
@@ -130,6 +133,14 @@ void gl_dev_ring_battery(gl_dev_t *d, uint8_t percent);
 void gl_dev_ring_open_window(gl_dev_t *d, uint32_t now);
 void gl_dev_ring_forget(gl_dev_t *d, uint32_t now);
 /* The debounced level of the glasses' own button (call every 10 ms with the same level gl_button uses). */
+/* ---- HID fallback ---- */
+/* An input report from a bonded HID remote (see gl_hid.h for the layouts). */
+void gl_dev_hid_report(gl_dev_t *d, uint32_t now, const uint8_t *data, size_t len);
+/* Start learn mode for GL_HID_* `target` (-1 cancels). */
+void gl_dev_hid_learn(gl_dev_t *d, uint32_t now, int target);
+void gl_dev_hid_learned(gl_dev_t *d, uint32_t now, uint16_t usage, uint8_t target); /* called by the adapter */
+void gl_dev_hid_learn_failed(gl_dev_t *d, uint32_t now, uint8_t reason);
+void gl_dev_hid_clear(gl_dev_t *d);
 void gl_dev_button_level(gl_dev_t *d, uint32_t now, bool down);
 /* Edit the ring mapping (kind -> GL_ACT_*). Persisted. -1 on a bad kind/action. */
 int gl_dev_set_mapping(gl_dev_t *d, uint8_t kind, uint8_t action);

@@ -234,7 +234,148 @@ static void test_window_timeout_is_reported_through_tick(void) {
     CHECK(!dev.ring.window_open);
 }
 
+/* ---- HID-over-GATT fallback ---- */
+static const uint8_t CONSUMER_PLAY[2] = {0xCD, 0x00}, CONSUMER_NONE[2] = {0, 0};
+static const uint8_t CONSUMER_VOLUP[2] = {0xE9, 0x00};
+
+static void hid_ticks(uint32_t from, uint32_t to) { for (uint32_t t = from; t <= to; t += 10) gl_dev_tick(&dev, t); }
+/* press at t, hold (ticking, as the real control task does), release at t + hold */
+static void hid_press_release(uint32_t t, const uint8_t *key, uint32_t hold_ms) {
+    gl_dev_hid_report(&dev, t, key, 2);
+    hid_ticks(t + 10, t + hold_ms - 10);
+    gl_dev_hid_report(&dev, t + hold_ms, CONSUMER_NONE, 2);
+}
+
+static void test_hid_parsing(void) {
+    uint16_t u[GL_HID_MAX_DOWN];
+    uint8_t kb[8] = {0x02, 0, 0x4F, 0x50, 0, 0, 0, 0}; /* shift + right/left arrow */
+    CHECK(gl_hid_usages(kb, 8, u) == 2 && u[0] == 0x074F && u[1] == 0x0750);
+    uint8_t roll[8] = {0, 0, 1, 0, 0, 0, 0, 0}; /* rollover error code: not a key */
+    CHECK(gl_hid_usages(roll, 8, u) == 0);
+    CHECK(gl_hid_usages(CONSUMER_PLAY, 2, u) == 1 && u[0] == 0x0CCD);
+    CHECK(gl_hid_usages(CONSUMER_NONE, 2, u) == 0);
+    uint8_t big[2] = {0x00, 0x05}; /* 0x0500 is not a consumer usage we map */
+    CHECK(gl_hid_usages(big, 2, u) == 0);
+    uint8_t odd[5] = {1, 2, 3, 4, 5};
+    fresh_flash(); boot(0);
+    gl_dev_hid_report(&dev, 10, odd, 5);
+    CHECK(dev.hid_in.unsupported == 1);
+}
+
+static void test_hid_learn_and_use(void) {
+    fresh_flash(); boot(0);
+    nev = 0;
+    /* an unlearned key does nothing */
+    hid_press_release(100, CONSUMER_PLAY, 50);
+    hid_ticks(200, 900);
+    CHECK(dev.dimming == 0 && nev == 0);
+    /* learn the play/pause key as THE BUTTON: the learning press itself does nothing */
+    gl_dev_hid_learn(&dev, 1000, GL_HID_BUTTON);
+    gl_dev_hid_report(&dev, 1100, CONSUMER_PLAY, 2);
+    gl_dev_hid_report(&dev, 1150, CONSUMER_NONE, 2);
+    hid_ticks(1200, 1900);
+    CHECK(dev.hid_n == 1 && dev.hid[0].usage == 0x0CCD && dev.hid[0].target == GL_HID_BUTTON);
+    CHECK(nev == 1 && evmsg[0] == GL_EV_RING_STATUS && evp[0][0] == GL_RS_HID_LEARNED && dev.dimming == 0);
+    CHECK(memcmp(&evp[0][5], "0CCD>button", 11) == 0);
+    gl_ringstatus_t s; memcpy(s.name, &evp[0][5], 11); s.name[11] = 0; s.state = GL_RS_HID_LEARNED;
+    char txt[64]; CHECK(strcmp(gl_ringlink_text(&s, txt, sizeof txt), "Remote learned: 0CCD>button") == 0);
+    /* a short press -> single press after the double window -> cycle dimming (the default mapping) */
+    nev = 0;
+    hid_press_release(3000, CONSUMER_PLAY, 80);
+    hid_ticks(3090, 3300);
+    CHECK(dev.dimming == 0); /* not yet: waiting for a possible double press */
+    hid_ticks(3310, 3700);
+    CHECK(dev.dimming == 333);
+    /* a double press -> toggle video, not dimming */
+    uint8_t before = dev.video_setting;
+    hid_press_release(5000, CONSUMER_PLAY, 60);
+    hid_ticks(5070, 5090);
+    hid_press_release(5100, CONSUMER_PLAY, 60);
+    hid_ticks(5170, 5700);
+    CHECK(dev.dimming == 333 && dev.video_setting != before);
+    /* held past the long-press time -> sleep/wake (panel off), once */
+    hid_press_release(8000, CONSUMER_PLAY, 800);
+    hid_ticks(8810, 9300);
+    CHECK(!dev.panel_on);
+    /* the table survives a power cycle */
+    CHECK(gl_dev_flush(&dev) == 0);
+    boot(20000);
+    CHECK(dev.hid_n == 1 && dev.hid[0].usage == 0x0CCD);
+    /* swipe targets act immediately, every press, with their own sequence numbers (no replay-drop) */
+    gl_dev_hid_learn(&dev, 21000, GL_HID_SWIPE_UP);
+    gl_dev_hid_report(&dev, 21100, CONSUMER_VOLUP, 2);
+    gl_dev_hid_report(&dev, 21150, CONSUMER_NONE, 2);
+    CHECK(dev.hid_n == 2);
+    dev.brightness_req = 300; /* headroom below the 1000 clamp */
+    uint16_t b0 = dev.brightness_req;
+    hid_press_release(22000, CONSUMER_VOLUP, 40);
+    hid_press_release(22200, CONSUMER_VOLUP, 40);
+    CHECK(dev.brightness_req == b0 + 200);
+    /* holding the key does not repeat */
+    gl_dev_hid_report(&dev, 23000, CONSUMER_VOLUP, 2);
+    gl_dev_hid_report(&dev, 23100, CONSUMER_VOLUP, 2);
+    gl_dev_hid_report(&dev, 23200, CONSUMER_NONE, 2);
+    CHECK(dev.brightness_req == b0 + 300); /* one press of a held key = one step */
+    /* rebinding the same usage replaces its entry */
+    gl_dev_hid_learn(&dev, 24000, GL_HID_SWIPE_DOWN);
+    gl_dev_hid_report(&dev, 24100, CONSUMER_VOLUP, 2);
+    gl_dev_hid_report(&dev, 24150, CONSUMER_NONE, 2);
+    CHECK(dev.hid_n == 2 && dev.hid[1].usage == 0x0CE9 && dev.hid[1].target == GL_HID_SWIPE_DOWN);
+}
+
+static void test_hid_learn_failures_and_requests(void) {
+    fresh_flash(); boot(0);
+    /* timeout */
+    gl_dev_hid_learn(&dev, 1000, GL_HID_BUTTON);
+    nev = 0;
+    hid_ticks(1010, 1000 + GL_HID_LEARN_MS - 10);
+    CHECK(nev == 0);
+    hid_ticks(1000 + GL_HID_LEARN_MS, 1000 + GL_HID_LEARN_MS + 20);
+    CHECK(nev == 1 && evp[0][0] == GL_RS_HID_LEARN_FAILED && evp[0][2] == GL_RR_TIMEOUT);
+    /* a key pressed after the timeout is not learned */
+    gl_dev_hid_report(&dev, 20000, CONSUMER_PLAY, 2);
+    CHECK(dev.hid_n == 0);
+    gl_dev_hid_report(&dev, 20010, CONSUMER_NONE, 2);
+    /* cancel */
+    gl_dev_hid_learn(&dev, 30000, GL_HID_BUTTON);
+    gl_dev_hid_learn(&dev, 30100, -1);
+    gl_dev_hid_report(&dev, 30200, CONSUMER_PLAY, 2);
+    CHECK(dev.hid_n == 0);
+    gl_dev_hid_report(&dev, 30210, CONSUMER_NONE, 2);
+    /* table full */
+    for (uint16_t i = 0; i < GL_HID_MAP_MAX; i++) {
+        uint8_t key[2] = {(uint8_t)(0x10 + i), 0};
+        gl_dev_hid_learn(&dev, 40000 + i * 100u, GL_HID_BUTTON);
+        gl_dev_hid_report(&dev, 40010 + i * 100u, key, 2);
+        gl_dev_hid_report(&dev, 40020 + i * 100u, CONSUMER_NONE, 2);
+    }
+    CHECK(dev.hid_n == GL_HID_MAP_MAX);
+    nev = 0;
+    gl_dev_hid_learn(&dev, 50000, GL_HID_BUTTON);
+    uint8_t extra[2] = {0xF0, 0x01};
+    gl_dev_hid_report(&dev, 50010, extra, 2);
+    CHECK(nev == 1 && evp[0][0] == GL_RS_HID_LEARN_FAILED && evp[0][2] == GL_RR_TABLE_FULL && dev.hid_n == GL_HID_MAP_MAX);
+    /* requests: learn (bad arg, cancel), read the table, clear it */
+    CHECK(req8(0, GL_MSG_RING_LEARN, 9) == GL_ST_BAD_ARG && req8(0, GL_MSG_RING_LEARN, 255) == GL_ST_OK && req8(0, GL_MSG_RING_LEARN, 1) == GL_ST_OK && dev.hid_in.learn_target == GL_HID_SWIPE_UP);
+    req(0, GL_MSG_GET_HID_MAP, NULL, 0);
+    CHECK(rlen == 1 + 1 + (size_t)GL_HID_MAP_MAX * 3 && resp[1] == GL_HID_MAP_MAX && resp[2] == 0x10 && resp[3] == 0x0C && resp[4] == GL_HID_BUTTON);
+    CHECK(req(0, GL_MSG_CLEAR_HID_MAP, NULL, 0) == GL_ST_OK && dev.hid_n == 0);
+    /* hosted: HID input is forwarded like any ring input, nothing acted on locally */
+    fresh_flash(); boot(0);
+    gl_dev_hid_learn(&dev, 100, GL_HID_SWIPE_UP);
+    gl_dev_hid_report(&dev, 110, CONSUMER_VOLUP, 2);
+    gl_dev_hid_report(&dev, 120, CONSUMER_NONE, 2);
+    req(0, GL_MSG_HOST_CLAIM, (const uint8_t[]){0x20, 0x03}, 2);
+    nev = 0;
+    uint16_t b = dev.brightness_req;
+    gl_dev_hid_report(&dev, 200, CONSUMER_VOLUP, 2);
+    CHECK(nev == 1 && evmsg[0] == GL_EV_RING && evp[0][0] == 3 && dev.brightness_req == b); /* kind 3 = swipe next */
+}
+
 int main(void) {
+    test_hid_parsing();
+    test_hid_learn_and_use();
+    test_hid_learn_failures_and_requests();
     test_link_manager();
     test_device_persists_the_bond_and_reports();
     test_button_holds_and_feedback();
