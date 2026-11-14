@@ -12,6 +12,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -26,7 +29,7 @@ jobs:
     outputs:
       firmware: ${{ steps.f.outputs.firmware }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: f
@@ -59,9 +62,10 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build (hardware transports on)
         run: cargo build --workspace --all-targets
       - name: Test (protocol, daemon, compositor, simulator integration)
@@ -84,14 +88,15 @@ jobs:
         # the minimum we support, and whatever the latest stable 3.x is
         python: ["3.10", "3.x"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: sdk/python/pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the simulator and the daemon (no USB/HID on Linux CI)
         run: cargo build -p glassesd -p glasses-sim --no-default-features
       - name: Install the SDK
@@ -105,13 +110,14 @@ jobs:
     name: rust (ubuntu-latest, incl. Linux capture build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: System libraries (udev for USB, PipeWire + clang for portal capture, software Vulkan for the GPU tests)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libudev-dev libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev libwayland-dev libxkbcommon-dev libx11-dev mesa-vulkan-drivers libvulkan1
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build (hardware transports on)
         run: cargo build --workspace --all-targets
       - name: Test (everything but the compositor)
@@ -139,8 +145,11 @@ jobs:
         # a draft pull request gets the Ubuntu run only (macOS minutes cost 10x)
         os: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft && '["ubuntu-latest"]' || '["macos-latest","ubuntu-latest"]') }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Test against protocol/vectors.json (ASan + UBSan)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Test against protocol/vectors.json (ASan + UBSan; LeakSanitizer is on explicitly on Linux, macOS ASan has none)
+        env:
+          ASAN_OPTIONS: detect_leaks=${{ runner.os == 'Linux' && '1' || '0' }}:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           rm -f firmware/test/vectors_gen.h
           make -C firmware test
@@ -152,9 +161,9 @@ jobs:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.3.2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cache ESP-IDF build dir and managed components
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             firmware/build
@@ -181,7 +190,7 @@ jobs:
       matrix:
         target: [esp32s3, esp32c3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Compile
         working-directory: firmware/ring
         shell: bash
