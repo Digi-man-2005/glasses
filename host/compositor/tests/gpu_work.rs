@@ -20,7 +20,10 @@ const EYE: EyeSize = EyeSize { w: 640, h: 360 };
 
 fn ctx() -> Option<GpuContext> {
     match GpuContext::new_offscreen() {
-        Ok(c) => Some(c),
+        Ok(c) => {
+            eprintln!("GPU adapter: {}", c.adapter_summary());
+            Some(c)
+        }
         Err(e) => {
             if std::env::var("GLASSES_REQUIRE_GPU").is_ok() {
                 panic!("GLASSES_REQUIRE_GPU is set but: {e}");
