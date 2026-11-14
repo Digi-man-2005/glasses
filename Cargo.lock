@@ -664,6 +664,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "glasses-calibrate"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "glasses-proto",
+ "glasses-sim",
+ "glassesd",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "glasses-compositor"
 version = "0.1.0"
 dependencies = [
