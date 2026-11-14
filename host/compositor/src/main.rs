@@ -36,6 +36,7 @@ glasses-compositor [OPTIONS]
   --fov-h <deg> | --fov-diag <deg> | --fov-preset <production|seeya_prototype>   panel FOV (derived targets, not measured)
   --work                  (with --screenshot) render the WORK scene from fake sources
   --sources a,b,c         (with --work) per-monitor sources     --demo-cards   add sample cards, toast and ticker
+  --denied                (with --work) simulate a missing Screen Recording permission
   --request-permission    ask macOS for Screen Recording permission (shows the system prompt), then exit
   --open-permission-settings   open the Screen Recording settings page, then exit
   optics-gen-test <out.toml> [strength]   write a TEST warp mesh (not real lens data)
@@ -72,7 +73,7 @@ fn main() {
         return;
     }
     let mut o = Options { preview: false, display: None, list_displays: false, scale: 0.5, eye: None, optics: None, port: 47810, token_file: None, no_daemon: false, pattern: None, exit_after: None, target_hz: None, fake_capture: false, source: None, preset: None, one_to_one: false, no_burn_in: false, fov_h_deg: None, request_permission: false, open_permission_settings: false };
-    let (mut work_shot, mut sources_arg, mut demo_cards, mut fov_diag, mut fov_preset) = (false, None::<String>, false, None::<f32>, None::<glassesd::fov::FovPreset>);
+    let (mut work_shot, mut sources_arg, mut demo_cards, mut fov_diag, mut fov_preset, mut denied) = (false, None::<String>, false, None::<f32>, None::<glassesd::fov::FovPreset>, false);
     let (mut shot, mut offsets, mut calib, mut twod) = (None::<PathBuf>, EyeOffsets::ZERO, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -121,6 +122,7 @@ fn main() {
             "--work" => work_shot = true,
             "--sources" => sources_arg = Some(val("--sources")),
             "--demo-cards" => demo_cards = true,
+            "--denied" => denied = true,
             "--twod" => twod = true,
             "-h" | "--help" => return print!("{HELP}"),
             other => { eprintln!("unknown option {other}\n\n{HELP}"); std::process::exit(2) }
@@ -163,7 +165,7 @@ fn main() {
         };
         let ctx = GpuContext::new_offscreen().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         eprintln!("GPU: {}", ctx.adapter_summary());
-        let so = glasses_compositor::shot::ShotOpts { eye, preset: o.preset.unwrap_or(Preset::Single), sources, one_to_one: o.one_to_one, demo_cards, fov_h_deg: o.fov_h_deg.unwrap_or(glassesd::fov::PRODUCTION_H_DEG), optics, focus: 0, t: 1.0 };
+        let so = glasses_compositor::shot::ShotOpts { eye, preset: o.preset.unwrap_or(Preset::Single), sources, one_to_one: o.one_to_one, demo_cards, fov_h_deg: o.fov_h_deg.unwrap_or(glassesd::fov::PRODUCTION_H_DEG), optics, focus: 0, t: 1.0, permission_denied: denied };
         let img = glasses_compositor::shot::render_work(&ctx, &so).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         write_png(path, &img).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         println!("wrote {} ({}x{})", path.display(), img.w, img.h);

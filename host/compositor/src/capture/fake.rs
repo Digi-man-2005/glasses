@@ -94,6 +94,7 @@ impl FakeControl {
 pub struct FakeBackend {
     st: Arc<Mutex<State>>,
     live: bool,
+    name: &'static str,
 }
 
 fn mk_display(index: usize, w: u32, h: u32) -> SourceInfo {
@@ -117,7 +118,13 @@ impl FakeBackend {
             windows: vec![mk_window(2000, "notes.rs - Editor", "FakeEdit", 5, 1100, 720), mk_window(2001, "Terminal", "FakeTerm", 6, 900, 540), mk_window(2002, "Glasses Preview", "glasses-compositor", 4242, 960, 540)],
             fail_listing: None,
         }));
-        (FakeBackend { st: st.clone(), live }, FakeControl { st })
+        (FakeBackend { st: st.clone(), live, name: "fake" }, FakeControl { st })
+    }
+
+    /// Report a different backend name (screenshots of what a macOS user would see).
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 
     /// Frames only when `FakeControl::push_frame` is called.
@@ -159,7 +166,7 @@ impl Drop for LiveStream {
 
 impl CaptureBackend for FakeBackend {
     fn name(&self) -> &'static str {
-        "fake"
+        self.name
     }
 
     fn permission(&self) -> Permission {

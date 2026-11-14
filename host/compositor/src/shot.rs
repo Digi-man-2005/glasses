@@ -28,11 +28,13 @@ pub struct ShotOpts {
     pub focus: usize,
     /// Fake-desktop animation time (moves the cursor).
     pub t: f32,
+    /// Simulate a missing Screen Recording permission (shows the on-screen notice).
+    pub permission_denied: bool,
 }
 
 impl Default for ShotOpts {
     fn default() -> Self {
-        ShotOpts { eye: EyeSize { w: 1920, h: 1080 }, preset: Preset::Single, sources: vec![SourceSpec::Display(0)], one_to_one: false, demo_cards: false, fov_h_deg: glassesd::fov::PRODUCTION_H_DEG, optics: Optics::default(), focus: 0, t: 1.0 }
+        ShotOpts { eye: EyeSize { w: 1920, h: 1080 }, preset: Preset::Single, sources: vec![SourceSpec::Display(0)], one_to_one: false, demo_cards: false, fov_h_deg: glassesd::fov::PRODUCTION_H_DEG, optics: Optics::default(), focus: 0, t: 1.0, permission_denied: false }
     }
 }
 
@@ -52,8 +54,13 @@ pub fn demo_overlay() -> OverlaySnapshot {
 /// Render one composed frame (left eye | right eye) of the WORK scene.
 pub fn render_work(c: &GpuContext, o: &ShotOpts) -> Result<Image, String> {
     let (backend, ctl) = FakeBackend::manual();
+    // a simulated missing permission is shown with the macOS wording
+    let backend = if o.permission_denied { backend.named("macos") } else { backend };
     let now = Instant::now();
     let mut state = WorkState::new(o.eye, CaptureManager::new(Box::new(backend), ExcludeCtx { own_pid: 1, glasses_displays: vec![] }), BurnIn::off(), now);
+    if o.permission_denied {
+        ctl.set_permission(crate::capture::Permission::Denied);
+    }
     state.set_fov(o.fov_h_deg);
     let mut layout = WorkLayout::preset(o.preset);
     for (m, s) in layout.monitors.iter_mut().zip(&o.sources) {
