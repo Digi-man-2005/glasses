@@ -86,7 +86,7 @@ impl DeviceModel {
             dimming: 0,
             panel_on: true,
             imu_enabled: false,
-            imu_rate: 200,
+            imu_rate: 400,
             temp_x10: 300,
             video_setting: VideoFormat::Auto,
             video_detected: Detected::TwoD,
@@ -239,7 +239,7 @@ impl DeviceModel {
             Request::GetCalibration => ok(B::Calibration(Box::new(self.ram_calib.clone()))),
             Request::ImuEnable { enable, rate_hz } => {
                 self.imu_enabled = enable;
-                self.imu_rate = if rate_hz == 0 { 200 } else { rate_hz.min(400) };
+                self.imu_rate = if rate_hz == 0 { 400 } else { rate_hz.clamp(200, 400) };
                 ok(B::ImuRate(self.imu_rate))
             }
             Request::ImuRecentre => {

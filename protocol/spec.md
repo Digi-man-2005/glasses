@@ -7,7 +7,7 @@ values; those live behind firmware driver interfaces (`TODO(datasheet)`).
 Two interfaces:
 
 1. **Device protocol** — host ⇄ ESP32-S3 over USB CDC (TCP in the simulator).
-2. **Orientation HID report** — ESP32-S3 → host, 200 Hz, only while enabled.
+2. **Orientation HID report** — ESP32-S3 → host, 400 Hz by default (never below 200 Hz), only while enabled.
 
 The host JSON-RPC API is in `/protocol/api.md`. The ring BLE GATT service is in §9.
 
@@ -52,7 +52,7 @@ Response payload = `status u8` + body (body only when status = 0). Host timeout 
 | 0x0008 | `SET_REFRESH_HINT` | `hz u16` | `accepted u8` |
 | 0x0009 | `SET_EYE_OFFSETS` | `lx,ly,rx,ry i16` px | — |
 | 0x000A | `GET_CALIBRATION` | — | calibration blob §4 |
-| 0x000B | `IMU_ENABLE` | `enable u8, rate_hz u16` (0 = 200) | `actual_rate_hz u16` |
+| 0x000B | `IMU_ENABLE` | `enable u8, rate_hz u16` (0 = 400; clamped to 200..=400) | `actual_rate_hz u16` |
 | 0x000C | `IMU_RECENTRE` | — | — |
 | 0x000D | `SET_CALIBRATION` | blob §4 | — (RAM only) |
 | 0x000E | `SAVE_CALIBRATION` | — | — (commit to flash) |
@@ -140,7 +140,7 @@ lifted with 3 °C hysteresis.
 
 ## 7. Orientation HID report
 
-Separate HID interface, Report ID 1, 200 Hz while `IMU_ENABLE(1)`:
+Separate HID interface, Report ID 1, 400 Hz (200..=400, see IMU_ENABLE) while `IMU_ENABLE(1)`:
 `id u8=1 | qw,qx,qy,qz i16 (value/32767) | ts_us u16 (wrapping) | accuracy u8 | seq u8`
 (13 bytes). BNO086 game rotation vector (no magnetometer). Frame: +X right, +Y up, +Z
 toward wearer; mounting rotation is a host config constant. Host renormalises, applies

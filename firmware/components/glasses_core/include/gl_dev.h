@@ -22,6 +22,10 @@ enum {
     GL_EV_BUTTON = 0x0101, GL_EV_THERMAL = 0x0102, GL_EV_FAULT = 0x0103, GL_EV_VIDEO_FORMAT = 0x0104, GL_EV_RING = 0x0105
 };
 
+#define GL_IMU_RATE_MIN 200u     /* the anchor's latency budget depends on this */
+#define GL_IMU_RATE_DEFAULT 400u /* BNO086 game rotation vector: up to 400 Hz (confirm at bring-up) */
+#define GL_IMU_RATE_MAX 400u
+
 typedef struct gl_dev gl_dev_t;
 /* Called for each event the device wants to send to the host. */
 typedef void (*gl_emit_fn)(void *ctx, uint16_t msg, const uint8_t *payload, size_t len);

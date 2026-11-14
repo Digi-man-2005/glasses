@@ -873,17 +873,20 @@ impl Daemon {
             return Ok(None);
         }
         // the anchor shows a capture of the game: say what that costs the game's own input lag
-        let lag = self.content_lag_ms();
-        let note = format!("Anchor adds ~{lag} ms input lag");
+        let (lag, measured) = self.content_lag();
+        let note = format!("Anchor adds ~{lag} ms input lag{}", if measured { "" } else { " (estimated)" });
         self.notify(note.clone(), 5000);
-        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag}));
+        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag, "estimated": !measured}));
         Ok(Some(note))
     }
 
     /// Measured capture-to-present latency (median) if the compositor has reported one, else the default.
-    fn content_lag_ms(&self) -> u32 {
+    fn content_lag(&self) -> (u32, bool) {
         let g = self.0.capture_report.lock().unwrap();
-        g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0).map(|m| m.round().max(1.0) as u32).unwrap_or(DEFAULT_CONTENT_LAG_MS)
+        match g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0) {
+            Some(m) => (m.round().max(1.0) as u32, true),
+            None => (DEFAULT_CONTENT_LAG_MS, false),
+        }
     }
 
     pub fn subscribe_orientation(&self) -> broadcast::Receiver<OrientMsg> {
@@ -905,7 +908,7 @@ impl Daemon {
             }
             v
         });
-        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag_ms(), "report": head})
+        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag().0, "content_lag_estimated": !self.content_lag().1, "report": head})
     }
 
     // ───────────────────────── overlay ─────────────────────────

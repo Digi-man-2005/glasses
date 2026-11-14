@@ -378,6 +378,21 @@ static void test_button(void) {
     CHECK(btn_run(glitch, 2, 1000, &n) < 0 && n == 0); /* 5 ms glitch is not a press */
 }
 
+static void test_imu_rate(void) {
+    /* the anchor's 8 ms head-motion budget needs >= 200 Hz: default 400, never below 200, never above 400 */
+    uint8_t b[3];
+    uint16_t asks[] = {0, 1, 100, 199, 200, 300, 400, 1000}, want[] = {400, 200, 200, 200, 200, 300, 400, 400};
+    for (unsigned i = 0; i < sizeof asks / sizeof *asks; i++) {
+        fresh(); claim(0);
+        b[0] = 1; b[1] = (uint8_t)asks[i]; b[2] = (uint8_t)(asks[i] >> 8);
+        CHECK(req(1, GL_MSG_IMU_ENABLE, b, 3) == GL_ST_OK);
+        CHECK(resp[1] == (uint8_t)want[i] && resp[2] == (uint8_t)(want[i] >> 8));
+        CHECK(dev.imu_rate == want[i]);
+    }
+    fresh();
+    CHECK(dev.imu_rate == 400);
+}
+
 int main(void) {
     test_button();
     test_crc_and_cobs();
@@ -392,6 +407,7 @@ int main(void) {
     test_thermal();
     test_command_errors();
     test_calibration_persistence();
+    test_imu_rate();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

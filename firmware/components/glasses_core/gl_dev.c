@@ -46,7 +46,7 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
     d->caps = 0x7F;
     d->mode = GL_MODE_GAME; /* STANDALONE default */
     d->brightness_req = 800;
-    d->imu_rate = 200;
+    d->imu_rate = GL_IMU_RATE_DEFAULT;
     d->panel_on = true;
     d->temp_x10 = 300;
     d->video_detected = 1;
@@ -262,7 +262,8 @@ void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *re
     case GL_MSG_GET_CALIBRATION: LEN(0); p += gl_calib_encode(&d->ram_calib, p); break;
     case GL_MSG_IMU_ENABLE:
         LEN(3);
-        d->imu_rate = r16(a + 1) == 0 ? 200 : (r16(a + 1) > 400 ? 400 : r16(a + 1));
+        /* default 400 Hz; never below 200 Hz: the anchor's 8 ms head-motion budget needs it (see docs/game-mode.md) */
+        d->imu_rate = r16(a + 1) == 0 ? GL_IMU_RATE_DEFAULT : (r16(a + 1) > GL_IMU_RATE_MAX ? GL_IMU_RATE_MAX : (r16(a + 1) < GL_IMU_RATE_MIN ? GL_IMU_RATE_MIN : r16(a + 1)));
         if (d->drv.imu.enable(d->drv.imu.ctx, a[0] != 0, d->imu_rate) != 0) { st = GL_ST_HW; break; }
         d->imu_enabled = a[0] != 0;
         w16(&p, d->imu_rate);

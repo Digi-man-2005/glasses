@@ -248,7 +248,7 @@ async fn anchor_notice_states_the_content_lag_and_uses_the_measured_value() {
     r.d.set_mode(Mode::Game).await.unwrap();
     // no measurement yet: the documented default
     let note = r.d.set_anchor(true).await.unwrap().unwrap();
-    assert_eq!(note, "Anchor adds ~20 ms input lag");
+    assert_eq!(note, "Anchor adds ~20 ms input lag (estimated)");
     let st = r.d.status().await;
     assert!(st["overlay"]["toasts"].as_u64().unwrap() >= 1, "the note is shown to the user: {st}");
     assert_eq!(st["anchor_latency"]["on"], true);
