@@ -255,6 +255,11 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
             let a: OffsetsP = p(params)?;
             d.set_eye_offsets(EyeOffsets { left_x: a.left_x, left_y: a.left_y, right_x: a.right_x, right_y: a.right_y }, a.save).await
         }
+        "get_displays" => Ok(d.display_report()),
+        "restore_display" => {
+            d.restore_display().await;
+            Ok(d.display_report())
+        }
         "get_compositor_state" => Ok(d.compositor_state()),
         "report_frame_stats" => {
             d.report_frame_stats(p::<FrameStatsReport>(params)?);

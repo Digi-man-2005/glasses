@@ -801,6 +801,7 @@ dependencies = [
  "glasses-proto",
  "glasses-sim",
  "hidapi",
+ "libc",
  "serde",
  "serde_json",
  "serialport",
@@ -810,6 +811,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

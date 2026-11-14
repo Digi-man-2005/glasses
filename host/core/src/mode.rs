@@ -27,6 +27,8 @@ pub enum AudioProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Bundle {
     pub refresh_hz: u16,
+    /// Prefer a variable-refresh display mode covering `refresh_hz` when the display has one.
+    pub vrr: bool,
     pub dimming: u16,
     pub brightness: u16,
     pub video_format: VideoFormat,
@@ -37,13 +39,13 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn work() -> Bundle {
-        Bundle { refresh_hz: 60, dimming: 0, brightness: 700, video_format: VideoFormat::Sbs, renderer: RendererPath::Compositor, imu: false, audio: AudioProfile::Speech }
+        Bundle { refresh_hz: 60, vrr: false, dimming: 0, brightness: 700, video_format: VideoFormat::Sbs, renderer: RendererPath::Compositor, imu: false, audio: AudioProfile::Speech }
     }
     pub fn game() -> Bundle {
-        Bundle { refresh_hz: 90, dimming: 800, brightness: 900, video_format: VideoFormat::Auto, renderer: RendererPath::Passthrough, imu: false, audio: AudioProfile::Game }
+        Bundle { refresh_hz: 90, vrr: false, dimming: 800, brightness: 900, video_format: VideoFormat::Auto, renderer: RendererPath::Passthrough, imu: false, audio: AudioProfile::Game }
     }
     pub fn off() -> Bundle {
-        Bundle { refresh_hz: 60, dimming: 0, brightness: 0, video_format: VideoFormat::Auto, renderer: RendererPath::Off, imu: false, audio: AudioProfile::Off }
+        Bundle { refresh_hz: 60, vrr: false, dimming: 0, brightness: 0, video_format: VideoFormat::Auto, renderer: RendererPath::Off, imu: false, audio: AudioProfile::Off }
     }
 }
 
@@ -52,6 +54,7 @@ impl Bundle {
 #[serde(default, deny_unknown_fields)]
 pub struct BundleCfg {
     pub refresh_hz: Option<u16>,
+    pub vrr: Option<bool>,
     pub dimming: Option<u16>,
     pub brightness: Option<u16>,
     pub video_format: Option<VideoFormat>,
@@ -63,6 +66,7 @@ pub struct BundleCfg {
 impl BundleCfg {
     pub fn apply(&self, mut b: Bundle) -> Bundle {
         b.refresh_hz = self.refresh_hz.unwrap_or(b.refresh_hz);
+        b.vrr = self.vrr.unwrap_or(b.vrr);
         b.dimming = self.dimming.unwrap_or(b.dimming).min(1000);
         b.brightness = self.brightness.unwrap_or(b.brightness).min(1000);
         b.video_format = self.video_format.unwrap_or(b.video_format);
@@ -85,7 +89,9 @@ pub enum Step {
     PanelPower(bool),
     DeviceMode(Mode),
     VideoFormat(VideoFormat),
-    Refresh(u16),
+    Refresh { hz: u16, vrr: bool },
+    /// Put the display back to the mode it had before the glasses were used.
+    RestoreDisplay,
     Dimming(u16),
     Brightness(u16),
     Renderer(RendererPath),
@@ -151,13 +157,13 @@ impl ModeManager {
     pub fn steps_for(&self, to: Mode) -> Vec<Step> {
         let b = self.bundle(to);
         if to == Mode::Off {
-            return vec![Step::Imu(false), Step::Renderer(RendererPath::Off), Step::Audio(AudioProfile::Off), Step::DeviceMode(Mode::Off), Step::PanelPower(false)];
+            return vec![Step::Imu(false), Step::Renderer(RendererPath::Off), Step::Audio(AudioProfile::Off), Step::DeviceMode(Mode::Off), Step::PanelPower(false), Step::RestoreDisplay];
         }
         vec![
             Step::PanelPower(true),
             Step::DeviceMode(to),
             Step::VideoFormat(b.video_format),
-            Step::Refresh(b.refresh_hz),
+            Step::Refresh { hz: b.refresh_hz, vrr: b.vrr },
             Step::Dimming(b.dimming),
             Step::Brightness(b.brightness),
             Step::Renderer(b.renderer),
@@ -278,7 +284,8 @@ mod tests {
         let mut m = mgr();
         go(&mut m, Mode::Work);
         let t = go(&mut m, Mode::Off);
-        assert_eq!(t.steps.last(), Some(&Step::PanelPower(false)));
+        assert_eq!(t.steps.last(), Some(&Step::RestoreDisplay), "leaving the glasses puts the user's display mode back");
+        assert!(t.steps.contains(&Step::PanelPower(false)));
         assert!(t.steps.contains(&Step::Imu(false)));
     }
 

@@ -145,7 +145,7 @@ fn main() {
     // panel FOV: explicit horizontal, else diagonal converted with the eye aspect, else a preset
     {
         let eye = o.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });
-        let cfg = glassesd::fov::DisplayCfg { preset: fov_preset, fov_h_deg: o.fov_h_deg, fov_diag_deg: fov_diag };
+        let cfg = glassesd::fov::DisplayCfg { preset: fov_preset, fov_h_deg: o.fov_h_deg, fov_diag_deg: fov_diag, ..Default::default() };
         match cfg.resolve(eye.w, eye.h) {
             Ok(f) => {
                 if o.fov_h_deg.is_some() || fov_diag.is_some() || fov_preset.is_some() {
