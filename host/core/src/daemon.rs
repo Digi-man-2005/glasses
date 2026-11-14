@@ -58,7 +58,7 @@ impl Connector for NoHardwareConnector {
 
 /// Everything the compositor needs, pushed as state changes. Also forwarded to API
 /// clients (the compositor process) as `compositor` notifications, except `Orientation`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum CompositorCmd {
     Renderer { path: RendererPath },
@@ -77,14 +77,14 @@ pub enum CompositorCmd {
     Pattern { pattern: Option<Pattern> },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlaySnapshot {
     pub cards: Vec<Card>,
     pub toasts: Vec<Toast>,
     pub focus: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibView {
     pub offsets: EyeOffsets,
     pub eye: Eye,
@@ -94,7 +94,7 @@ pub struct CalibView {
 }
 
 /// Snapshot a (re)connecting compositor needs to catch up.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompState {
     pub renderer: RendererPath,
     pub offsets: EyeOffsets,
@@ -928,6 +928,23 @@ impl Daemon {
         self.comp(CompositorCmd::Calibration { view: Some(Self::calib_view(&s)) });
         *self.0.calib.lock().unwrap() = Some(s);
         Ok(json!({"status": "started"}))
+    }
+
+    /// Calibration session controls that are not nudges: change the selected eye or axis
+    /// (the vertical axis shows the dedicated vertical-alignment check).
+    pub async fn calibration_control(&self, action: &str) -> Result<(), RpcError> {
+        let view = {
+            let mut g = self.0.calib.lock().unwrap();
+            let s = g.as_mut().ok_or_else(|| RpcError::App("no calibration in progress".into()))?;
+            match action {
+                "switch_eye" => s.switch_eye(),
+                "toggle_axis" => s.toggle_axis(),
+                other => return Err(RpcError::Params(format!("unknown calibration action {other:?} (switch_eye | toggle_axis)"))),
+            }
+            Self::calib_view(s)
+        };
+        self.comp(CompositorCmd::Calibration { view: Some(view) });
+        Ok(())
     }
 
     pub async fn calibration_nudge(&self, eye: Eye, dx: i16, dy: i16) -> Result<EyeOffsets, RpcError> {

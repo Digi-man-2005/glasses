@@ -106,6 +106,11 @@ fn yes() -> bool {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ControlP {
+    action: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FinishP {
     save: bool,
 }
@@ -190,6 +195,10 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         "get_compositor_state" => Ok(d.compositor_state()),
         "report_frame_stats" => {
             d.report_frame_stats(p::<FrameStatsReport>(params)?);
+            Ok(json!({}))
+        }
+        "calibration_control" => {
+            d.calibration_control(&p::<ControlP>(params)?.action).await?;
             Ok(json!({}))
         }
         "finish_calibration" => d.finish_calibration(p::<FinishP>(params)?.save).await,
