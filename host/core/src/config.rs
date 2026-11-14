@@ -112,7 +112,12 @@ impl Config {
     }
 }
 
+/// The per-user config directory. `GLASSES_CONFIG_DIR` overrides it: development runs and tests set it to a temporary
+/// directory so nothing ever touches the real one.
 pub fn default_config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("GLASSES_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
         home.unwrap_or_default().join("Library/Application Support/glasses")

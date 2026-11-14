@@ -24,6 +24,9 @@ fn token_path() -> std::path::PathBuf {
 
 #[tokio::main]
 async fn main() {
+    if glasses_proto::early_exit("glasses-calibrate", "glasses-calibrate   interactive per-eye alignment through a running glassesd.\n\n  --version, -V   print the version and exit\n  --help, -h      this text") {
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tp = token_path();
     let token = std::fs::read_to_string(&tp).unwrap_or_else(|e| {

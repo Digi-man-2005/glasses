@@ -11,12 +11,13 @@ cargo test --workspace
 ## Run against the simulator
 ```
 cargo run -p glasses-sim -- --port 47800        # console: ring tap|double|long|next|prev, temp 52, video sbs, unplug, status
+export GLASSES_CONFIG_DIR=$(mktemp -d)   # REQUIRED for development builds: see "Development safety" below
 cat > glassesd.toml <<EOT
 [device]
 sim_addr = "127.0.0.1:47800"
 EOT
 cargo run -p glassesd -- --config glassesd.toml
-export GLASSES_TOKEN_FILE="<config dir>/token"   # created by glassesd on first start (mode 0600)
+# the token is created in $GLASSES_CONFIG_DIR/token on first start (mode 0600); glassesctl finds it there
 cargo run -p glassesctl -- status
 cargo run -p glassesctl -- mode game
 cargo run -p glassesctl -- card "Hello" "from the API" --ttl 5000
@@ -41,3 +42,14 @@ USB VID/PID are placeholders (`TODO(vid-pid)`), BLE UUIDs are placeholders (`TOD
 ## Regenerating shared vectors
 `UPDATE_VECTORS=1 cargo test -p glasses-proto` rewrites `protocol/vectors.json`; the C header is
 generated from it by `tools/gen_c_vectors.py` (the Makefile does this automatically).
+
+## Development safety
+
+No binary may start the daemon or touch your real config directory during development or tests unless you ask for it:
+
+* `--version` and `--help` (also `-V`, `-h`) exit before any other startup work: no config read, no token, no socket, no window, no files.
+  A test per binary proves it (`startup_safety.rs`).
+* `GLASSES_CONFIG_DIR` overrides the config directory (token, config file, portal tokens, display journal). Use a temporary one for all development runs.
+* A `glassesd` built by cargo (run from `target/debug` or `target/release`) **refuses to start** when it would use the real config directory
+  (no `GLASSES_CONFIG_DIR`, no `config_dir` in the config file). Override with `--use-real-config` when you mean it. Installed/packaged binaries are not affected.
+  The read-only commands `--list-displays` and `--restore-display` are always allowed.

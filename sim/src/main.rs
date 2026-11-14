@@ -5,8 +5,13 @@ use glasses_proto::*;
 use glasses_sim::{spawn, ModelConfig};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+const HELP: &str = "glasses-sim [--port N]   mock glasses on 127.0.0.1 (default port 47800) with a tiny console (type `help`).\n\n  --version, -V   print the version and exit\n  --help, -h      this text";
+
 #[tokio::main]
 async fn main() {
+    if glasses_proto::early_exit("glasses-sim", HELP) {
+        return;
+    }
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse().unwrap())).init();
     let port: u16 = std::env::args().skip_while(|a| a != "--port").nth(1).and_then(|p| p.parse().ok()).unwrap_or(47800);
     let h = match spawn(port, ModelConfig::default()).await {

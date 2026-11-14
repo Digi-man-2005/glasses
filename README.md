@@ -47,10 +47,11 @@ make -C firmware test        # C core vs protocol/vectors.json, with ASan/UBSan 
 ## Try it with the simulator
 
 ```sh
+export GLASSES_CONFIG_DIR=$(mktemp -d)              # development runs never touch your real config directory
 cargo run -p glasses-sim -- --port 47800            # terminal 1: mock glasses (type `help`)
 cp glassesd.example.toml glassesd.toml              # set sim_addr = "127.0.0.1:47800"
-cargo run -p glassesd -- --config glassesd.toml     # terminal 2
-export GLASSES_TOKEN_FILE="$HOME/Library/Application Support/glasses/token"   # macOS; see docs/setup.md
+cargo run -p glassesd -- --config glassesd.toml     # terminal 2 (a cargo-built daemon refuses to start without GLASSES_CONFIG_DIR)
+# the token is in $GLASSES_CONFIG_DIR/token; glassesctl and the compositor find it through the same variable
 cargo run -p glassesctl -- status                   # terminal 3
 cargo run -p glassesctl -- mode game
 ```

@@ -17,6 +17,9 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
+    if glasses_proto::early_exit("glassesd-guard", "glassesd-guard --backend <spec> --display <id> --original <mode> [--journal <path>]\n  internal helper: restores a display mode if its parent dies. Not for direct use.") {
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let (Some(spec), Some(display), Some(orig)) = (arg(&args, "--backend"), arg(&args, "--display"), arg(&args, "--original")) else {
         eprintln!("usage: glassesd-guard --backend <spec> --display <id> --original <mode> [--journal <path>]");

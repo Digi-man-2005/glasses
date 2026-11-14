@@ -20,6 +20,9 @@ fn token_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("GLASSES_TOKEN_FILE") {
         return p.into();
     }
+    if let Some(d) = std::env::var_os("GLASSES_CONFIG_DIR") {
+        return std::path::PathBuf::from(d).join("token");
+    }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/glasses/token")
@@ -131,11 +134,10 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("glassesctl {}", glasses_proto::version_string());
+    if glasses_proto::early_exit("glassesctl", "glassesctl <command>   control glassesd (status, mode, dim, ring, thermal, ...). See docs/cli.md.\n\n  --version, -V   print the version and exit\n  --help, -h      this text\n\nEnvironment: GLASSES_PORT (default 47810), GLASSES_TOKEN_FILE or GLASSES_CONFIG_DIR (where the API token is).") {
         return;
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let offset = match parse_offset(&args) {
         Ok(o) => o,
         Err(e) => {

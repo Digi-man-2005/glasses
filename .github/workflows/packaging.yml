@@ -1,14 +1,17 @@
 name: packaging
 
-# Builds the installable artifacts. On a tag v* the artifacts are attached to a DRAFT release.
+# Builds the installable artifacts, ONLY on a v* tag or by hand (never on pushes or pull requests: macOS minutes cost 10x).
+# On a tag v* the artifacts are attached to a DRAFT release.
 # No signing secrets are needed: macOS is ad-hoc signed and Windows unsigned until credentials exist
 # (docs/packaging.md explains how to switch to Developer ID / a code-signing certificate).
 on:
-  pull_request:
-    paths: ['packaging/**', '.github/workflows/packaging.yml']
   push:
     tags: ['v*']
   workflow_dispatch:
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write

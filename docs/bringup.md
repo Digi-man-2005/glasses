@@ -85,7 +85,7 @@ glasses: ready: GL-XXXXXXXX (STANDALONE until a host claims)
 
 ```sh
 system_profiler SPUSBDataType | grep -B2 -A6 "303A\|glasses"     # the device is there
-cd ~/glasses && cargo run --release -p glassesd     # reads ~/Library/Application Support/glasses/glassesd.toml; leave device.sim_addr unset
+cd ~/glasses && cargo run --release -p glassesd -- --use-real-config    # a cargo-built daemon needs this flag to use ~/Library/Application Support/glasses; leave device.sim_addr unset
 glassesctl status        # connected true, serial GL-..., device.firmware 0.1.0
 ```
 

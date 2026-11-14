@@ -1,10 +1,16 @@
 name: ci
-# Full matrix on pushes to main and on pull requests only. A new push to the same ref
-# cancels the superseded run (saves Actions minutes on a private repo).
+# Actions minutes are limited (macOS counts 10x, Windows 2x), so:
+#  * DRAFT pull-request pushes run only the cheap Ubuntu jobs: Rust build + tests (incl. the Linux capture build),
+#    the portable C tests, the Python SDK;
+#  * the full matrix (macOS + Windows Rust, macOS C tests, the ESP-IDF builds) runs on pull requests that are marked
+#    ready for review (also when they are updated) and on pushes to main;
+#  * a new push to the same ref cancels the superseded run;
+#  * packaging/release builds are in packaging.yml and only run on v* tags or by hand.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -46,6 +52,7 @@ jobs:
 
   rust:
     name: rust (${{ matrix.os }})
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -109,11 +116,13 @@ jobs:
         run: cargo build --workspace --all-targets
       - name: Test (everything but the compositor)
         run: cargo test --workspace --exclude glasses-compositor --no-fail-fast
-      - name: Test the compositor (one thread: software Vulkan crashes when devices are created concurrently)
+      - name: "Test the compositor (one thread, because software Vulkan crashes when devices are created concurrently)"
         run: cargo test -p glasses-compositor --no-fail-fast -- --test-threads=1
       - name: GPU adapter report (software Vulkan on the runner)
         shell: bash
         run: cargo test -p glasses-compositor --test gpu --test gpu_work --test gpu_anchor --test gpu_burnin -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sed -E 's/^test [a-z_0-9]+ \.\.\. //' | sort | uniq -c
+      - name: Shared vectors are current
+        run: git diff --exit-code protocol/vectors.json protocol/ring_vectors.json
       - name: Linux capture (portal + PipeWire) compiles
         run: cargo build -p glasses-compositor --features linux-capture
       - name: Linux packaging builds
@@ -127,7 +136,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # a draft pull request gets the Ubuntu run only (macOS minutes cost 10x)
+        os: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft && '["ubuntu-latest"]' || '["macos-latest","ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Test against protocol/vectors.json (ASan + UBSan)
@@ -138,7 +148,7 @@ jobs:
   firmware-build:
     name: firmware ESP32-S3 build (ESP-IDF 5.3)
     needs: changes
-    if: needs.changes.outputs.firmware == 'true'
+    if: needs.changes.outputs.firmware == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     container: espressif/idf:v5.3.2
     steps:
@@ -163,7 +173,7 @@ jobs:
   ring-build:
     name: ring stand-in firmware (${{ matrix.target }}, ESP-IDF 5.3)
     needs: changes
-    if: needs.changes.outputs.firmware == 'true'
+    if: needs.changes.outputs.firmware == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     container: espressif/idf:v5.3.2
     strategy:

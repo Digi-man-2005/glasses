@@ -61,9 +61,9 @@ The goal is a 20-minute check that the daemon runs and that portal capture shows
 4. **Daemon test** (three terminals in the VM):
    ```sh
    ./target/release/glasses-sim --port 47800                       # 1: the mock glasses
+   export GLASSES_CONFIG_DIR=$(mktemp -d)                             # required for a cargo-built daemon
    printf '[device]\nsim_addr = "127.0.0.1:47800"\n' > /tmp/g.toml
    ./target/release/glassesd --config /tmp/g.toml                   # 2
-   export GLASSES_TOKEN_FILE=~/.config/glasses/token
    ./target/release/glassesctl status                               # 3: expect "connected": true, mode work
    ./target/release/glassesctl display                              # lists the VM's displays (names come from EDID)
    ./target/release/glassesctl thermal && ./target/release/glassesctl burn-in
