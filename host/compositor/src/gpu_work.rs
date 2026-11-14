@@ -34,6 +34,19 @@ struct BlitU {
     pad: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AnchorU {
+    r0: [f32; 4],
+    r1: [f32; 4],
+    r2: [f32; 4],
+    centre_f: [f32; 4],
+    plane: [f32; 4],
+    dst: [f32; 2],
+    dim: f32,
+    pad: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorDraw {
     /// Which uploaded source slot feeds this monitor.
@@ -53,7 +66,17 @@ pub struct OverlayDraw {
 #[derive(Debug, Clone, Default)]
 pub struct WorkPlan {
     pub monitors: Vec<MonitorDraw>,
+    /// 3DoF anchor: draw the first monitor reprojected by this orientation instead of at its
+    /// fixed rectangle. The overlay stays head-locked on top.
+    pub anchor: Option<crate::anchor::AnchorParams>,
     pub overlay: Option<OverlayDraw>,
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Blit,
+    Anchor,
+    Overlay,
 }
 
 struct Tex {
@@ -85,6 +108,7 @@ pub struct WorkRenderer {
     resample: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
+    anchor: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     cursor: std::cell::Cell<u64>,
@@ -126,8 +150,10 @@ impl WorkRenderer {
         let resample = mk("resample", &rs, "vs", "fs", None);
         let blit = mk("blit", &bs, "vs", "fs_exact", None);
         let overlay = mk("overlay", &bs, "vs", "fs_overlay", Some(over));
+        let an = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("anchor"), source: wgpu::ShaderSource::Wgsl(include_str!("anchor.wgsl").into()) });
+        let anchor = mk("anchor", &an, "vs", "fs", None);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("work uniforms"), size: UNIFORM_SLOT * UNIFORM_SLOTS, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        WorkRenderer { device, queue, eye, resample, blit, overlay, bgl, uniforms, cursor: std::cell::Cell::new(0), sources: Default::default(), scaled: Default::default(), tmp: Default::default(), overlay_tex: None }
+        WorkRenderer { device, queue, eye, resample, blit, overlay, anchor, bgl, uniforms, cursor: std::cell::Cell::new(0), sources: Default::default(), scaled: Default::default(), tmp: Default::default(), overlay_tex: None }
     }
 
     pub fn source_size(&self, slot: usize) -> Option<(u32, u32)> {
@@ -188,7 +214,7 @@ impl WorkRenderer {
             label: Some("work bind"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.uniforms, offset: 0, size: std::num::NonZeroU64::new(64) }) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.uniforms, offset: 0, size: std::num::NonZeroU64::new(128) }) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
             ],
         })
@@ -261,13 +287,20 @@ impl WorkRenderer {
         let es = self.eye;
         for which in [Eye::Left, Eye::Right] {
             let view = r.eye_texture(which).create_view(&Default::default());
-            let mut jobs: Vec<(u32, wgpu::BindGroup, bool)> = Vec::new(); // (uniform offset, bind, is_overlay)
-            for m in &plan.monitors {
+            let mut jobs: Vec<(u32, wgpu::BindGroup, Job)> = Vec::new();
+            for (mi, m) in plan.monitors.iter().enumerate() {
                 let Some(sc) = self.scaled[m.slot].as_ref().filter(|_| self.sources[m.slot].is_some()) else { continue };
+                if let (0, Some(a)) = (mi, &plan.anchor) {
+                    let rows = |r: [f32; 3]| [r[0], r[1], r[2], 0.0];
+                    let u = AnchorU { r0: rows(a.rot[0]), r1: rows(a.rot[1]), r2: rows(a.rot[2]), centre_f: [a.centre[0], a.centre[1], a.focal_px, 0.0], plane: [a.plane_centre[0], a.plane_centre[1], a.tex[0] as f32, a.tex[1] as f32], dst: [es.w as f32, es.h as f32], dim: 1.0, pad: 0.0 };
+                    let off = self.alloc(&u);
+                    jobs.push((off, self.bind(&sc.view), Job::Anchor));
+                    continue;
+                }
                 let d = m.placement.dest;
                 let u = BlitU { rect: [d.x as f32, d.y as f32, d.w as f32, d.h as f32], dst: [es.w as f32, es.h as f32], src_off: [0, 0], shift: [0, 0], dim: 1.0, pad: 0.0 };
                 let off = self.alloc(&u);
-                jobs.push((off, self.bind(&sc.view), false));
+                jobs.push((off, self.bind(&sc.view), Job::Blit));
             }
             if let (Some(o), Some(tex)) = (&plan.overlay, &self.overlay_tex) {
                 let disp = match which {
@@ -277,11 +310,15 @@ impl WorkRenderer {
                 let u = BlitU { rect: [0.0, 0.0, es.w as f32, es.h as f32], dst: [es.w as f32, es.h as f32], src_off: [0, 0], shift: [o.shift.0 + disp, o.shift.1], dim: o.dim, pad: 0.0 };
                 let off = self.alloc(&u);
                 let bind = self.bind(&tex.view);
-                jobs.push((off, bind, true));
+                jobs.push((off, bind, Job::Overlay));
             }
             let mut pass = Self::pass(&mut enc, &view, true);
-            for (off, bind, is_overlay) in &jobs {
-                pass.set_pipeline(if *is_overlay { &self.overlay } else { &self.blit });
+            for (off, bind, job) in &jobs {
+                pass.set_pipeline(match job {
+                    Job::Overlay => &self.overlay,
+                    Job::Blit => &self.blit,
+                    Job::Anchor => &self.anchor,
+                });
                 pass.set_bind_group(0, bind, &[*off]);
                 pass.draw(0..6, 0..1);
             }

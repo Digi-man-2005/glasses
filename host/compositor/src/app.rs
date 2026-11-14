@@ -52,6 +52,10 @@ pub struct Options {
     pub fov_h_deg: Option<f32>,
     pub request_permission: bool,
     pub open_permission_settings: bool,
+    /// Allowance for panel scan-out added to the prediction horizon, ms (a guess to tune on hardware).
+    pub anchor_scanout_ms: f32,
+    /// Short head-motion prediction to scan-out in the anchored view.
+    pub anchor_predict: bool,
 }
 
 #[derive(Debug)]
@@ -116,6 +120,11 @@ pub struct App {
     card_pending: Option<Instant>,
     card_latency: FrameStats,
     last_capture_report: Instant,
+    orient: crate::anchor::OrientCell,
+    /// Daemon-arrival time of the orientation the current frame was drawn with.
+    anchor_sample_us: Option<u64>,
+    anchor_stats: crate::anchor::AnchorStats,
+    last_anchor_report: Instant,
     pub exit_summary: Option<crate::frame::FrameReport>,
 }
 
@@ -161,9 +170,10 @@ impl App {
         let mut state = WorkState::new(eye, CaptureManager::new(backend, ExcludeCtx { own_pid: std::process::id(), glasses_displays: vec![] }), if opts.no_burn_in { BurnIn::off() } else { BurnIn::default() }, now);
         state.set_fov(content.fov_h_deg);
         state.set_layout(content.layout.clone());
+        let orient = crate::anchor::OrientCell::default();
         let client = (!opts.no_daemon).then(|| {
             let p = proxy.clone();
-            client::spawn(opts.port, opts.token_file.clone().unwrap_or_else(client::token_path), move |e| {
+            client::spawn(opts.port, opts.token_file.clone().unwrap_or_else(client::token_path), orient.clone(), move |e| {
                 let _ = p.send_event(UserEvent::Client(e));
             })
         });
@@ -193,6 +203,10 @@ impl App {
             card_pending: None,
             card_latency: FrameStats::new(120, 60.0),
             last_capture_report: now,
+            orient,
+            anchor_sample_us: None,
+            anchor_stats: crate::anchor::AnchorStats::new(),
+            last_anchor_report: now,
             exit_summary: None,
         })
     }
@@ -413,7 +427,8 @@ impl App {
     // ─────────── WORK mode ───────────
 
     fn work_frame(&mut self, now: Instant) {
-        let out = self.state.tick(now);
+        let mut out = self.state.tick(now);
+        let anchored = self.content.renderer == RendererPath::Anchored;
         let Some(g) = &mut self.gfx else { return };
         for (slot, f) in &out.uploads {
             g.work.upload_source(*slot, f.w, f.h, &f.bgra);
@@ -424,7 +439,99 @@ impl App {
         if out.overlay_cleared {
             g.work.clear_overlay();
         }
+        if anchored {
+            // The newest orientation at the last possible moment: after the uploads, right before the
+            // draw is built and submitted, predicted forward to when this frame will be scanned out.
+            let interval = 1.0 / self.stats.target_hz().max(1.0);
+            let remaining = (interval - now.elapsed().as_secs_f32()).clamp(0.0, interval);
+            let to_scanout = remaining + self.opts.anchor_scanout_ms.max(0.0) / 1000.0;
+            let (latest, prev) = self.orient.latest();
+            let at = Instant::now();
+            let q = crate::anchor::orientation_for_draw(latest, prev, at, to_scanout, self.opts.anchor_predict);
+            self.anchor_stats.frames += 1;
+            match (q, out.plan.monitors.first()) {
+                (Some(q), Some(m)) => {
+                    out.plan.anchor = Some(crate::anchor::params(q, self.eye, self.content.fov_h_deg, m.placement.dest));
+                    if let Some(l) = latest {
+                        self.anchor_sample_us = Some(l.t_us);
+                        let age = at.saturating_duration_since(l.seen).as_secs_f32();
+                        let predicted = self.opts.anchor_predict && prev.is_some() && age <= crate::anchor::STALE_S;
+                        let ahead = if predicted { (age + to_scanout).min(crate::anchor::MAX_PREDICT_S) * 1000.0 } else { 0.0 };
+                        self.anchor_stats.predicted_ms.record(ahead);
+                    }
+                }
+                (None, Some(m)) => {
+                    // no orientation yet: show the screen where WORK would
+                    self.anchor_stats.frames_without_orientation += 1;
+                    out.plan.anchor = Some(crate::anchor::params(glassesd::imu::Quat::IDENTITY, self.eye, self.content.fov_h_deg, m.placement.dest));
+                    self.anchor_sample_us = None;
+                }
+                _ => {}
+            }
+        } else {
+            self.anchor_sample_us = None;
+        }
         g.work.draw(&g.renderer, &out.plan);
+    }
+
+    /// Anchored mode: head-motion latency of the frame just handed to the display, and a report
+    /// to the daemon once a second.
+    fn anchor_frame_done(&mut self) {
+        if self.content.renderer != RendererPath::Anchored {
+            return;
+        }
+        if let Some(t) = self.anchor_sample_us.take() {
+            self.anchor_stats.head_motion.record(crate::anchor::now_unix_us().saturating_sub(t) as f32 / 1000.0);
+        }
+        if self.last_anchor_report.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_anchor_report = Instant::now();
+        let lat = |r: Option<crate::anchor::LatReport>| r.map(|r| json!({"p50": r.p50_ms, "p95": r.p95_ms, "max": r.max_ms, "n": r.n}));
+        let head = lat(self.anchor_stats.head_motion.report());
+        if let Some(h) = &head {
+            let (p95, max) = (h["p95"].as_f64().unwrap_or(0.0), h["max"].as_f64().unwrap_or(0.0));
+            if p95 >= glassesd::daemon::HEAD_MOTION_BUDGET_MS as f64 {
+                tracing::warn!("head-motion latency p95 {p95:.1} ms is over the {} ms budget (max {max:.1} ms)", glassesd::daemon::HEAD_MOTION_BUDGET_MS);
+            } else {
+                tracing::info!("head-motion latency p95 {p95:.1} ms (budget {} ms), max {max:.1} ms", glassesd::daemon::HEAD_MOTION_BUDGET_MS);
+            }
+        }
+        let content = self.state.latency().map(|r| json!({"p50": r.p50_ms, "p99": r.p99_ms, "max": r.max_ms, "avg": r.avg_ms, "note": "captured frame arriving in the compositor -> handed to the display; excludes OS capture delivery and panel scan-out"}));
+        if let Some(c) = &self.client {
+            c.call("report_anchor", json!({
+                "head_motion_ms": head,
+                "content_ms": content,
+                "predicted_ahead_ms": lat(self.anchor_stats.predicted_ms.report()),
+                "transport_ms": lat(self.orient.link_stats().0),
+                "sample_interval_ms": lat(self.orient.link_stats().1),
+                "frames": self.anchor_stats.frames,
+                "frames_without_orientation": self.anchor_stats.frames_without_orientation,
+                "predict": self.opts.anchor_predict,
+                "scanout_allowance_ms": self.opts.anchor_scanout_ms,
+                "note": "head_motion_ms: orientation sample received by the daemon -> frame handed to the display (software only; sensor and panel scan-out excluded). It includes up to one sample interval of waiting for the next sample (sample_interval_ms) and the daemon->compositor hop (transport_ms).",
+            }));
+        }
+    }
+
+    /// Acquire the next swapchain image (None = skip this frame).
+    fn acquire(g: &mut Gfx) -> Option<wgpu::SurfaceTexture> {
+        match g.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                g.surface.configure(&g.ctx.device, &g.config);
+                Some(f)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                g.surface.configure(&g.ctx.device, &g.config);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                tracing::error!("surface validation error");
+                None
+            }
+        }
     }
 
     fn report_capture(&self) {
@@ -584,6 +691,15 @@ impl App {
             }
         }
         self.work_mode = !self.stepped_out() && self.content.calibration.is_none() && self.content.pattern.is_none();
+        // Anchored: take the swapchain image BEFORE sampling the orientation, so any wait for the
+        // display (vsync) happens before the newest sample is read, not between sample and present.
+        let mut early: Option<wgpu::SurfaceTexture> = None;
+        if self.work_mode && self.content.renderer == RendererPath::Anchored {
+            early = match self.gfx.as_mut().and_then(Self::acquire) {
+                Some(f) => Some(f),
+                None => return,
+            };
+        }
         if self.work_mode {
             self.work_frame(now);
         } else {
@@ -593,21 +709,9 @@ impl App {
         let preview = self.opts.preview;
         let Some(g) = &mut self.gfx else { return };
         g.renderer.compose(layout, &offsets, software);
-        let frame = match g.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                g.surface.configure(&g.ctx.device, &g.config);
-                f
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                g.surface.configure(&g.ctx.device, &g.config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                tracing::error!("surface validation error");
-                return;
-            }
+        let frame = match early.take().or_else(|| Self::acquire(g)) {
+            Some(f) => f,
+            None => return,
         };
         let view = frame.texture.create_view(&Default::default());
         let src = g.renderer.frame_size();
@@ -619,6 +723,7 @@ impl App {
         g.window.pre_present_notify();
         g.ctx.queue.present(frame);
         self.frame_no += 1;
+        self.anchor_frame_done();
         let shown = Instant::now();
         self.state.frame_presented(shown);
         if let Some(t) = self.card_pending.take() {

@@ -47,16 +47,16 @@ pub fn panel_from_status(status: &Value) -> Option<EyeSize> {
     Some(EyeSize { w: d.get("panel_w")?.as_u64()? as u32, h: d.get("panel_h")?.as_u64()? as u32 })
 }
 
-pub fn spawn(port: u16, token_file: PathBuf, on_event: impl Fn(ClientEvent) + Send + 'static) -> ClientHandle {
+pub fn spawn(port: u16, token_file: PathBuf, orient: crate::anchor::OrientCell, on_event: impl Fn(ClientEvent) + Send + 'static) -> ClientHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-        rt.block_on(run(port, token_file, rx, on_event));
+        rt.block_on(run(port, token_file, rx, orient, on_event));
     });
     ClientHandle { tx }
 }
 
-async fn run(port: u16, token_file: PathBuf, mut rx: mpsc::UnboundedReceiver<(String, Value)>, on_event: impl Fn(ClientEvent)) {
+async fn run(port: u16, token_file: PathBuf, mut rx: mpsc::UnboundedReceiver<(String, Value)>, orient: crate::anchor::OrientCell, on_event: impl Fn(ClientEvent)) {
     let mut announced_missing = false;
     loop {
         let token = match std::fs::read_to_string(&token_file) {
@@ -83,6 +83,10 @@ async fn run(port: u16, token_file: PathBuf, mut rx: mpsc::UnboundedReceiver<(St
         let (mut tx, mut rd) = ws.split();
         let _ = tx.send(Message::Text(json!({"jsonrpc":"2.0","id":1,"method":"get_compositor_state"}).to_string())).await;
         let _ = tx.send(Message::Text(json!({"jsonrpc":"2.0","id":2,"method":"get_status"}).to_string())).await;
+        // the high-rate orientation stream goes straight into a shared cell read at draw time,
+        // not through the window's event queue (the newest sample must win, with no queueing)
+        let _ = tx.send(Message::Text(json!({"jsonrpc":"2.0","id":3,"method":"subscribe_orientation"}).to_string())).await;
+        orient.clear();
         let (mut state, mut panel, mut got_state, mut got_status) = (None, None, false, false);
         let mut next_id = 10u64;
         let mut pending: std::collections::HashMap<u64, String> = Default::default();
@@ -94,7 +98,12 @@ async fn run(port: u16, token_file: PathBuf, mut rx: mpsc::UnboundedReceiver<(St
                         break
                     };
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                    if v["method"] == "compositor" {
+                    if v["method"] == "orientation" {
+                        if let (Some(q), Some(t)) = (v["params"]["q"].as_array(), v["params"]["t_us"].as_u64()) {
+                            let f = |i: usize| q.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                            orient.push(glassesd::imu::Quat { w: f(0), x: f(1), y: f(2), z: f(3) }, t);
+                        }
+                    } else if v["method"] == "compositor" {
                         if let Some(c) = parse_cmd(&v["params"]) {
                             // keep the snapshot we are about to send current
                             on_event(ClientEvent::Cmd(Box::new(c)));

@@ -16,6 +16,14 @@ default = ["hardware"]
 # Real USB CDC + HID. Build with --no-default-features for a simulator-only daemon.
 hardware = ["dep:serialport", "dep:hidapi"]
 
+[[bin]]
+name = "glassesd-guard"
+path = "src/bin/guard.rs"
+
+[[bin]]
+name = "glassesd-displaytest"
+path = "src/bin/displaytest.rs"
+
 [dependencies]
 serialport = { workspace = true, optional = true }
 hidapi = { workspace = true, optional = true }
@@ -30,6 +38,12 @@ thiserror.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 getrandom = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 glasses-sim = { path = "../../sim" }

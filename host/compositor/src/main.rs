@@ -33,6 +33,8 @@ glasses-compositor [OPTIONS]
   --source <spec>         without a daemon: monitor 0 shows none | display:N | window:TEXT
   --preset <name>         without a daemon: single | two | three      --one-to-one   1:1 pixel mapping
   --no-burn-in            disable the overlay orbit shift and idle dimming
+  --anchor-scanout-ms <n> panel scan-out allowance added to head-motion prediction (default 4; a guess to tune on hardware)
+  --anchor-no-predict     3DoF anchor: draw with the newest orientation as-is (no prediction)
   --fov-h <deg> | --fov-diag <deg> | --fov-preset <production|seeya_prototype>   panel FOV (derived targets, not measured)
   --work                  (with --screenshot) render the WORK scene from fake sources
   --sources a,b,c         (with --work) per-monitor sources     --demo-cards   add sample cards, toast and ticker
@@ -72,7 +74,7 @@ fn main() {
         println!("wrote {out}");
         return;
     }
-    let mut o = Options { preview: false, display: None, list_displays: false, scale: 0.5, eye: None, optics: None, port: 47810, token_file: None, no_daemon: false, pattern: None, exit_after: None, target_hz: None, fake_capture: false, source: None, preset: None, one_to_one: false, no_burn_in: false, fov_h_deg: None, request_permission: false, open_permission_settings: false };
+    let mut o = Options { preview: false, display: None, list_displays: false, scale: 0.5, eye: None, optics: None, port: 47810, token_file: None, no_daemon: false, pattern: None, exit_after: None, target_hz: None, fake_capture: false, source: None, preset: None, one_to_one: false, no_burn_in: false, fov_h_deg: None, request_permission: false, open_permission_settings: false, anchor_scanout_ms: 4.0, anchor_predict: true };
     let (mut work_shot, mut sources_arg, mut demo_cards, mut fov_diag, mut fov_preset, mut denied) = (false, None::<String>, false, None::<f32>, None::<glassesd::fov::FovPreset>, false);
     let (mut shot, mut offsets, mut calib, mut twod) = (None::<PathBuf>, EyeOffsets::ZERO, false, false);
     let mut it = args.iter();
@@ -117,6 +119,8 @@ fn main() {
                 let n = val("--fov-preset");
                 fov_preset = Some(match n.as_str() { "production" => glassesd::fov::FovPreset::Production, "seeya_prototype" => glassesd::fov::FovPreset::SeeyaPrototype, _ => { eprintln!("unknown FOV preset {n:?} (production, seeya_prototype)"); std::process::exit(2) } });
             }
+            "--anchor-scanout-ms" => o.anchor_scanout_ms = val("--anchor-scanout-ms").parse().unwrap_or(4.0),
+            "--anchor-no-predict" => o.anchor_predict = false,
             "--request-permission" => o.request_permission = true,
             "--open-permission-settings" => o.open_permission_settings = true,
             "--work" => work_shot = true,
@@ -145,7 +149,7 @@ fn main() {
     // panel FOV: explicit horizontal, else diagonal converted with the eye aspect, else a preset
     {
         let eye = o.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });
-        let cfg = glassesd::fov::DisplayCfg { preset: fov_preset, fov_h_deg: o.fov_h_deg, fov_diag_deg: fov_diag };
+        let cfg = glassesd::fov::DisplayCfg { preset: fov_preset, fov_h_deg: o.fov_h_deg, fov_diag_deg: fov_diag, ..Default::default() };
         match cfg.resolve(eye.w, eye.h) {
             Ok(f) => {
                 if o.fov_h_deg.is_some() || fov_diag.is_some() || fov_preset.is_some() {

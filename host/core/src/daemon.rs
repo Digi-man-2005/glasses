@@ -4,7 +4,7 @@ use crate::calibration::{plan_sync, CalibSession, CalibStore, Eye};
 use crate::pattern::Pattern;
 use crate::config::Config;
 use crate::device::{DeviceClient, DeviceError, DeviceMsg};
-use crate::display::{mode_for, AudioController, DisplayController};
+use crate::display::{Applied, AudioController, DisplayBackend, DisplayManager, DisplayPolicy, GuardMode, Wanted};
 use crate::imu::{ImuPipeline, Quat};
 use crate::input::{Action, InputEvent, InputRouter, Mapping, Source};
 use crate::mode::{ModeError, ModeManager, RendererPath, Step};
@@ -224,6 +224,8 @@ struct State {
     thermal: Option<(ThermalLevel, u16, i16)>,
     ring_on_glasses: bool,
     display_warning: Option<String>,
+    vrr: bool,
+    display_last: Option<Value>,
     refresh_hz: u16,
     mismatch_warned: bool,
     mismatch_gen: u64,
@@ -239,7 +241,7 @@ pub struct Inner {
     layout: Mutex<WorkLayout>,
     events: broadcast::Sender<ApiEvent>,
     comp: mpsc::UnboundedSender<CompositorCmd>,
-    display: Arc<dyn DisplayController>,
+    display: Arc<DisplayManager>,
     audio: Arc<dyn AudioController>,
     store: CalibStore,
     mapping: Mapping,
@@ -255,14 +257,34 @@ pub struct Inner {
     comp_state: Mutex<CompState>,
     layout_store: LayoutStore,
     capture_report: Mutex<Option<(Instant, Value)>>,
+    orient: broadcast::Sender<OrientMsg>,
+    anchor_report: Mutex<Option<(Instant, Value)>>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
 #[derive(Clone)]
 pub struct Daemon(pub Arc<Inner>);
 
+/// One orientation sample for the compositor's last-moment reprojection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct OrientMsg {
+    /// w, x, y, z of the smoothed, recentred orientation.
+    pub q: [f32; 4],
+    /// When the daemon received the IMU sample (microseconds since the Unix epoch).
+    pub t_us: u64,
+}
+
+pub fn unix_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
+/// Software part of the head-motion budget (orientation received -> frame submitted).
+pub const HEAD_MOTION_BUDGET_MS: f32 = 8.0;
+/// What we tell the user the anchor costs the game's own input latency until measured.
+pub const DEFAULT_CONTENT_LAG_MS: u32 = 20;
+
 pub struct Platform {
-    pub display: Arc<dyn DisplayController>,
+    pub display: Arc<dyn DisplayBackend>,
     pub audio: Arc<dyn AudioController>,
     pub connector: Arc<dyn Connector>,
 }
@@ -283,7 +305,7 @@ impl Daemon {
             layout: Mutex::new(WorkLayout::preset(Preset::Single)),
             events,
             comp,
-            display: platform.display,
+            display: Arc::new(DisplayManager::new(platform.display.clone(), display_policy(&cfg, platform.display.name()))),
             audio: platform.audio,
             store,
             mapping: Mapping::from_cfg(&cfg.input),
@@ -299,10 +321,13 @@ impl Daemon {
             comp_state: Mutex::new(CompState::new()),
             layout_store: LayoutStore::new(cfg.dir().join("work_layout.json")),
             capture_report: Mutex::new(None),
+            orient: broadcast::channel(64).0,
+            anchor_report: Mutex::new(None),
             frame_stats: Mutex::new(None),
             cfg,
         };
         let d = Daemon(Arc::new(inner));
+        d.recover_display();
         d.load_initial_layout();
         d.spawn_input_loop(input_rx);
         d.spawn_overlay_expiry();
@@ -443,6 +468,7 @@ impl Daemon {
         if self.0.calib.lock().unwrap().take().is_some() {
             self.comp(CompositorCmd::Calibration { view: None });
         }
+        self.restore_display().await;
         warn!(%serial, "glasses disconnected");
         self.emit("device_disconnected", json!({"serial": serial}));
     }
@@ -553,6 +579,7 @@ impl Daemon {
         let t = self.0.start.elapsed().as_secs_f32();
         let q = self.0.imu.lock().unwrap().push(s.quat(), t);
         self.comp(CompositorCmd::Orientation(q));
+        let _ = self.0.orient.send(OrientMsg { q: [q.w, q.x, q.y, q.z], t_us: unix_us() });
         let us = t0.elapsed().as_micros();
         if us > 1000 {
             warn!(us, "orientation processing slow (budget: part of 8 ms)");
@@ -623,8 +650,12 @@ impl Daemon {
                 dev.call(Request::SetVideoFormat(*f)).await?;
                 self.0.state.lock().unwrap().video_setting = Some(*f);
             }
-            Step::Refresh(hz) => {
-                self.0.state.lock().unwrap().refresh_hz = *hz;
+            Step::Refresh { hz, vrr } => {
+                {
+                    let mut st = self.0.state.lock().unwrap();
+                    st.refresh_hz = *hz;
+                    st.vrr = *vrr;
+                }
                 let _ = dev.call(Request::SetRefreshHint(*hz)).await?; // `accepted = false` is advisory
                 self.apply_display().await;
             }
@@ -642,6 +673,7 @@ impl Daemon {
                 }
             }
             Step::Audio(p) => self.0.audio.set_profile(*p),
+            Step::RestoreDisplay => self.restore_display().await,
         }
         Ok(())
     }
@@ -656,32 +688,82 @@ impl Daemon {
         }
     }
 
-    /// Set the OS display mode and tell the compositor which layout to output.
+    /// Change the glasses display to the mode the current bundle and video format need, through
+    /// the display manager (which never touches any other display), and tell the compositor which
+    /// layout to output. A missing glasses display or a refused mode is reported, never fatal.
     async fn apply_display(&self) {
-        let (hz, panel) = {
+        let (hz, vrr) = {
             let st = self.0.state.lock().unwrap();
-            (st.refresh_hz as u32, ())
+            (st.refresh_hz as u32, st.vrr)
         };
-        let _ = panel;
         let (pw, ph) = match self.0.device.read().await.as_ref() {
             Some(d) => (d.info.panel_w as u32, d.info.panel_h as u32),
             None => return,
         };
         let sbs = self.output_sbs();
-        let mode = mode_for(sbs, pw, ph, hz);
-        let disp = self.0.display.clone();
-        let m2 = mode.clone();
-        let res = tokio::task::spawn_blocking(move || disp.set_mode(&m2)).await;
-        let warning = match res {
-            Ok(Ok(())) => None,
+        let want = Wanted { width: if sbs { pw * 2 } else { pw }, height: ph, hz, vrr };
+        let mgr = self.0.display.clone();
+        let w2 = want.clone();
+        let t0 = Instant::now();
+        let res = tokio::task::spawn_blocking(move || mgr.apply(&w2)).await;
+        let (warning, last) = match res {
+            Ok(Ok(Applied::Changed { from, to, took })) => (None, json!({"result": "changed", "from": from.label(), "to": to.label(), "took_ms": took.as_millis() as u64})),
+            Ok(Ok(Applied::Unchanged(m))) => (None, json!({"result": "unchanged", "mode": m.label()})),
+            Ok(Ok(Applied::NoTarget)) => (None, json!({"result": "no glasses display found: nothing was changed"})),
             Ok(Err(e)) => {
-                warn!(error = %e, ?mode, "display mode not applied");
-                Some(e.to_string())
+                warn!(error = %e, wanted = %format!("{}x{}@{}", want.width, want.height, want.hz), "display mode not applied");
+                (Some(e.to_string()), json!({"result": "error", "message": e.to_string()}))
             }
-            Err(e) => Some(e.to_string()),
+            Err(e) => (Some(e.to_string()), json!({"result": "error", "message": e.to_string()})),
         };
-        self.0.state.lock().unwrap().display_warning = warning;
+        debug!(ms = t0.elapsed().as_millis() as u64, "apply_display");
+        {
+            let mut st = self.0.state.lock().unwrap();
+            st.display_warning = warning;
+            st.display_last = Some(last);
+        }
         self.comp(CompositorCmd::OutputSbs { sbs });
+    }
+
+    /// Put the glasses display back to the mode it had before we first changed it.
+    pub async fn restore_display(&self) {
+        let mgr = self.0.display.clone();
+        match tokio::task::spawn_blocking(move || mgr.restore()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(error = %e, "could not restore the display mode (the guard and journal stay armed)");
+                self.0.state.lock().unwrap().display_warning = Some(format!("restore failed: {e}"));
+            }
+            Err(e) => warn!(error = %e, "restore task failed"),
+        }
+    }
+
+    /// At startup: undo a display change a previous run left behind (crash, power cut).
+    fn recover_display(&self) {
+        let Some(j) = self.0.cfg.dir().join("display_restore.json").to_str().map(std::path::PathBuf::from) else { return };
+        match DisplayManager::recover(&j) {
+            Ok(Some(r)) => warn!(display = %r.display_id, mode = %r.original.label(), "restored a display mode a previous run left behind"),
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "could not recover the display from the previous run"),
+        }
+    }
+
+    /// Orderly shutdown: release the glasses and put the display back.
+    pub async fn shutdown(&self) {
+        if let Ok(d) = self.device().await {
+            let _ = d.call(Request::HostClaim { lease_ms: 0 }).await;
+        }
+        self.restore_display().await;
+    }
+
+    /// Restore the display mode if this process panics (the guard covers abort and kill -9).
+    pub fn install_panic_restore(&self) {
+        self.0.display.install_panic_restore();
+    }
+
+    /// Everything about display control for `get_displays`.
+    pub fn display_report(&self) -> Value {
+        json!({"manager": self.0.display.status(), "displays": self.0.display.inventory(), "last_change": self.0.state.lock().unwrap().display_last.clone()})
     }
 
     // ───────────────────────── simple device setters ─────────────────────────
@@ -774,7 +856,8 @@ impl Daemon {
     }
 
     /// Toggle the 3DoF anchor (GAME only). Default path stays at 0 ms added latency.
-    pub async fn set_anchor(&self, on: bool) -> Result<(), RpcError> {
+    /// Returns the notice shown to the user when the anchor was turned on.
+    pub async fn set_anchor(&self, on: bool) -> Result<Option<String>, RpcError> {
         if self.mode() != Mode::Game {
             return Err(RpcError::App("the 3DoF anchor is only available in GAME mode".into()));
         }
@@ -785,7 +868,44 @@ impl Daemon {
         }
         self.0.anchor.store(on, Ordering::SeqCst);
         self.comp(CompositorCmd::Renderer { path: if on { RendererPath::Anchored } else { RendererPath::Passthrough } });
-        Ok(())
+        if !on {
+            *self.0.anchor_report.lock().unwrap() = None;
+            return Ok(None);
+        }
+        // the anchor shows a capture of the game: say what that costs the game's own input lag
+        let lag = self.content_lag_ms();
+        let note = format!("Anchor adds ~{lag} ms input lag");
+        self.notify(note.clone(), 5000);
+        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag}));
+        Ok(Some(note))
+    }
+
+    /// Measured capture-to-present latency (median) if the compositor has reported one, else the default.
+    fn content_lag_ms(&self) -> u32 {
+        let g = self.0.capture_report.lock().unwrap();
+        g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0).map(|m| m.round().max(1.0) as u32).unwrap_or(DEFAULT_CONTENT_LAG_MS)
+    }
+
+    pub fn subscribe_orientation(&self) -> broadcast::Receiver<OrientMsg> {
+        self.0.orient.subscribe()
+    }
+
+    /// The compositor's anchor measurements (head-motion and content latency, prediction).
+    pub fn report_anchor(&self, v: Value) {
+        *self.0.anchor_report.lock().unwrap() = Some((Instant::now(), v));
+    }
+
+    fn anchor_latency_json(&self) -> Value {
+        let head = self.0.anchor_report.lock().unwrap().as_ref().map(|(at, v)| {
+            let mut v = v.clone();
+            v["age_ms"] = json!(at.elapsed().as_millis() as u64);
+            v["head_motion_budget_ms"] = json!(HEAD_MOTION_BUDGET_MS);
+            if let Some(p95) = v["head_motion_ms"]["p95"].as_f64() {
+                v["head_motion_within_budget"] = json!(p95 < HEAD_MOTION_BUDGET_MS as f64);
+            }
+            v
+        });
+        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag_ms(), "report": head})
     }
 
     // ───────────────────────── overlay ─────────────────────────
@@ -1225,7 +1345,9 @@ impl Daemon {
             "refresh_hz": st.refresh_hz,
             "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
             "display_warning": st.display_warning,
+            "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
             "anchor": self.0.anchor.load(Ordering::SeqCst),
+            "anchor_latency": self.anchor_latency_json(),
             "overlay": {"cards": cards, "toasts": toasts},
             "work": {"layout": self.0.layout.lock().unwrap().clone(), "focus": self.0.comp_state.lock().unwrap().focus, "fov_h_deg": self.0.comp_state.lock().unwrap().fov_h_deg, "fov_source": self.0.comp_state.lock().unwrap().fov_source.clone()},
             "capture": self.0.capture_report.lock().unwrap().as_ref().map(|(at, v)| {
@@ -1256,5 +1378,29 @@ fn drop_lock_sbs(st: &State) -> bool {
         Some(VideoFormat::Sbs) => true,
         Some(VideoFormat::TwoD) => false,
         _ => st.video.0 == Some(Detected::Sbs),
+    }
+}
+
+/// Where the guard binary lives by default: next to the daemon (or one directory up, for test binaries).
+pub fn default_guard_path() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let name = if cfg!(windows) { "glassesd-guard.exe" } else { "glassesd-guard" };
+    let here = exe.parent().map(|p| p.join(name)).unwrap_or_default();
+    if here.exists() {
+        return here;
+    }
+    exe.parent().and_then(|p| p.parent()).map(|p| p.join(name)).filter(|p| p.exists()).unwrap_or(here)
+}
+
+/// Display safety policy from the config. A real OS display always requires the restore guard.
+fn display_policy(cfg: &Config, backend: &str) -> DisplayPolicy {
+    let real = !matches!(backend, "sim" | "fake" | "stub");
+    let path = cfg.display.guard_path.clone().unwrap_or_else(default_guard_path);
+    DisplayPolicy {
+        edid_name: cfg.device.edid_name.clone(),
+        allow_ids: cfg.display.allow_display_ids.clone(),
+        journal: Some(cfg.dir().join("display_restore.json")),
+        guard: if real { GuardMode::Required(path) } else { GuardMode::Auto(path) },
+        control: cfg.display.control.unwrap_or(true),
     }
 }

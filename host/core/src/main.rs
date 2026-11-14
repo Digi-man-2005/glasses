@@ -3,7 +3,7 @@ use glassesd::config::{default_config_dir, Config};
 use glassesd::daemon::{CompositorCmd, Connector, Daemon, Platform, TcpConnector};
 #[cfg(not(feature = "hardware"))]
 use glassesd::daemon::NoHardwareConnector;
-use glassesd::display::{StubAudio, StubDisplay};
+use glassesd::display::{DisplayBackend, DisplayManager, SimConfig, SimDisplay, StubAudio, StubDisplay};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
@@ -27,6 +27,36 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // read-only: show what the OS reports, so you can see what the daemon would (not) touch
+    if args.iter().any(|a| a == "--list-displays") {
+        let b = glassesd::display::os::platform_backend();
+        match b.list() {
+            Ok(list) => {
+                println!("backend: {}   (the daemon only ever changes a display matching device.edid_name = {:?}; built-in displays are never matched)", b.name(), cfg.device.edid_name);
+                for d in list {
+                    println!("{}  {:<28} {}{}  current {}", d.id, d.name, if d.builtin { "built-in " } else { "" }, "", d.current.label());
+                    if let Ok(modes) = b.modes(&d.id) {
+                        println!("    modes: {}", modes.iter().map(|m| m.label()).collect::<Vec<_>>().join(" "));
+                    }
+                }
+            }
+            Err(e) => eprintln!("cannot list displays: {e}"),
+        }
+        return;
+    }
+    // recovery: put back a display mode a previous (crashed/killed) run left behind
+    if args.iter().any(|a| a == "--restore-display") {
+        let journal = cfg.dir().join("display_restore.json");
+        match DisplayManager::recover(&journal) {
+            Ok(Some(r)) => println!("restored {} to {}", r.display_id, r.original.label()),
+            Ok(None) => println!("nothing to restore (no journal at {})", journal.display()),
+            Err(e) => {
+                eprintln!("could not restore: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let token_path = cfg.api.token_file.clone().unwrap_or_else(|| cfg.dir().join("token"));
     let token = match api::load_or_create_token(&token_path) {
         Ok(t) => t,
@@ -45,7 +75,26 @@ async fn main() {
     #[cfg(feature = "hardware")]
     let hid = (cfg.device.sim_addr.is_none()).then(|| (cfg.device.usb_vid, cfg.device.usb_pid));
     let port = cfg.api.port;
-    let (daemon, mut comp_rx) = Daemon::new(cfg, Platform { display: Arc::new(StubDisplay), audio: Arc::new(StubAudio), connector });
+    let display: Arc<dyn DisplayBackend> = match cfg.display.backend.as_deref().unwrap_or("os") {
+        "os" => Arc::from(glassesd::display::os::platform_backend()),
+        "none" => Arc::new(StubDisplay),
+        "sim" => Arc::new(SimDisplay::memory(SimConfig::default())),
+        other => match other.strip_prefix("sim:") {
+            Some(path) => {
+                // a file-backed simulated display, created on first use
+                if !std::path::Path::new(path).exists() {
+                    let _ = SimDisplay::create_file(path, SimConfig::default());
+                }
+                Arc::new(SimDisplay::file(path))
+            }
+            None => {
+                error!("display.backend must be \"os\", \"none\", \"sim\" or \"sim:<file>\" (got {other:?})");
+                std::process::exit(2);
+            }
+        },
+    };
+    let (daemon, mut comp_rx) = Daemon::new(cfg, Platform { display, audio: Arc::new(StubAudio), connector });
+    daemon.install_panic_restore();
     #[cfg(feature = "hardware")]
     if let Some((vid, pid)) = hid {
         // Orientation arrives over HID on hardware; restart the reader after unplug/replug.
@@ -75,8 +124,24 @@ async fn main() {
         std::process::exit(2);
     }
     info!(token_file = %token_path.display(), "glassesd started");
+    // Ctrl-C and SIGTERM both shut down in order: release the glasses, put the display back
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let term_fut = async {
+        match term.as_mut() {
+            Some(t) => {
+                t.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term_fut = std::future::pending::<()>();
     tokio::select! {
         _ = daemon.run() => {}
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
+        _ = term_fut => info!("terminated: shutting down"),
     }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), daemon.shutdown()).await;
 }

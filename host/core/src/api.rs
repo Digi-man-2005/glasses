@@ -102,14 +102,32 @@ async fn client(d: Daemon, sock: TcpStream, token: String) {
     };
     let (mut tx, mut rx) = ws.split();
     let mut events = d.subscribe();
+    // only connections that ask (the compositor) get the high-rate orientation stream
+    let mut orient: Option<tokio::sync::broadcast::Receiver<crate::daemon::OrientMsg>> = None;
     loop {
         tokio::select! {
+            o = async { match orient.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
+                match o {
+                    Ok(mut m) => {
+                        // latest wins: anything queued behind this sample is older news
+                        let r = orient.as_mut().unwrap();
+                        while let Ok(n) = r.try_recv() { m = n; }
+                        let n = json!({"jsonrpc": "2.0", "method": "orientation", "params": {"q": m.q, "t_us": m.t_us}});
+                        if tx.send(Message::Text(n.to_string())).await.is_err() { break }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => orient = None,
+                }
+            }
             msg = rx.next() => {
                 let Some(Ok(msg)) = msg else { break };
                 let Message::Text(text) = msg else {
                     if matches!(msg, Message::Close(_)) { break }
                     continue
                 };
+                if text.contains("subscribe_orientation") && serde_json::from_str::<Value>(&text).map(|v| v["method"] == "subscribe_orientation").unwrap_or(false) {
+                    orient = Some(d.subscribe_orientation());
+                }
                 let reply = handle_text(&d, &text).await;
                 if let Some(r) = reply {
                     if tx.send(Message::Text(r.to_string())).await.is_err() { break }

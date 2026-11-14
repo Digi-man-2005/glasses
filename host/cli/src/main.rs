@@ -72,6 +72,8 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["scale", mode @ ("fit" | "1:1")] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }})),
         ["scale", mode @ ("fit" | "1:1"), m] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }, "monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
         ["pan", m, dx, dy] => ("pan_monitor".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "dx": dx.parse::<i32>().map_err(|_| "dx must be an integer")?, "dy": dy.parse::<i32>().map_err(|_| "dy must be an integer")?})),
+        ["display"] => ("get_displays".into(), json!({})),
+        ["display", "restore"] => ("restore_display".into(), json!({})),
         ["sources"] => ("get_status".into(), json!({"__select": "capture"})),
         ["pattern", name] => ("set_pattern".into(), json!({"name": name})),
         ["mode", m @ ("off" | "work" | "game")] => ("set_mode".into(), json!({"mode": m})),
@@ -104,7 +106,7 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["raw", m] => (m.to_string(), json!({})),
         ["raw", m, p] => (m.to_string(), serde_json::from_str(p).map_err(|e| format!("bad json: {e}"))?),
         ["watch"] => return Ok(None),
-        _ => return Err("usage: glassesctl status|mode|dim|brightness|video|card|notify|clear|recentre|anchor|calibrate|raw|watch (see source header)".into()),
+        _ => return Err("usage: glassesctl status|display|mode|dim|brightness|video|card|notify|clear|recentre|anchor|calibrate|raw|watch (see source header)".into()),
     }))
 }
 

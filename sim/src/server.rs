@@ -62,7 +62,7 @@ pub async fn spawn(port: u16, cfg: ModelConfig) -> std::io::Result<SimHandle> {
     // housekeeping + IMU ticker
     let t = h.clone();
     tokio::spawn(async move {
-        let mut iv = tokio::time::interval(std::time::Duration::from_millis(5));
+        let mut iv = tokio::time::interval(std::time::Duration::from_millis(1));
         let mut last_imu = 0u64;
         loop {
             iv.tick().await;

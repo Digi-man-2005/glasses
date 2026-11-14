@@ -233,9 +233,14 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
             Ok(json!({}))
         }
         "set_anchor" => {
-            d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
+            let note = d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
+            Ok(json!({"notice": note}))
+        }
+        "report_anchor" => {
+            d.report_anchor(params);
             Ok(json!({}))
         }
+        "subscribe_orientation" => Ok(json!({"subscribed": true})), // handled by the connection (api.rs)
         "inject_input" => {
             d.inject(InputEvent { kind: p::<InjectP>(params)?.kind, source: Source::Api });
             Ok(json!({}))
@@ -254,6 +259,11 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         "set_eye_offsets" => {
             let a: OffsetsP = p(params)?;
             d.set_eye_offsets(EyeOffsets { left_x: a.left_x, left_y: a.left_y, right_x: a.right_x, right_y: a.right_y }, a.save).await
+        }
+        "get_displays" => Ok(d.display_report()),
+        "restore_display" => {
+            d.restore_display().await;
+            Ok(d.display_report())
         }
         "get_compositor_state" => Ok(d.compositor_state()),
         "report_frame_stats" => {

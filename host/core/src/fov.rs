@@ -45,6 +45,16 @@ pub struct DisplayCfg {
     pub preset: Option<FovPreset>,
     pub fov_h_deg: Option<f32>,
     pub fov_diag_deg: Option<f32>,
+    /// Which display backend controls modes: "os" (default), "sim" (in-memory simulated display),
+    /// "sim:<file>" (file-backed simulated display), or "none". With "os" nothing is ever changed
+    /// unless a display matching `[device] edid_name` exists (and it is never a built-in display).
+    pub backend: Option<String>,
+    /// `false`: never change any display mode.
+    pub control: Option<bool>,
+    /// Display ids that may be changed even though they are not the glasses. Only for supervised tests.
+    pub allow_display_ids: Vec<String>,
+    /// Path of the `glassesd-guard` binary (default: next to the daemon).
+    pub guard_path: Option<std::path::PathBuf>,
 }
 
 /// Rectilinear conversion: tan(h/2) = tan(d/2) * w / sqrt(w^2 + h^2).
