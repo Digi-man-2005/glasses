@@ -4,7 +4,7 @@ Async client for the `glassesd` local API: assistant cards, ticker strips, toast
 sources, modes, patterns, alignment. It only ever talks to `127.0.0.1`.
 
 ```sh
-pip install -e "sdk/python[dev]"       # Python 3.9+, depends on `websockets`
+pip install -e "sdk/python[dev]"       # Python 3.10+, depends on `websockets`
 ```
 
 ```python

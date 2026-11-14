@@ -7,7 +7,7 @@ name = "glasses-sdk"
 version = "0.1.0"
 description = "Async Python client for the glassesd local API (cards, ticker, layouts, modes)."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["websockets>=12"]
 
 [project.optional-dependencies]

@@ -70,12 +70,12 @@ jobs:
 
   python-sdk:
     name: python SDK (py${{ matrix.python }})
-    # pinned: ubuntu-latest (26.04) has no prebuilt Python 3.9, our minimum supported version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.12"]
+        # the minimum we support, and whatever the latest stable 3.x is
+        python: ["3.10", "3.x"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
