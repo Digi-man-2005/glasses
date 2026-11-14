@@ -37,6 +37,12 @@ void ring_ble_set_config_cb(void (*cb)(const rc_config_t *)) { s_cfg_cb = cb; }
 void ring_ble_set_initial_config(const rc_config_t *c) { s_cfg = *c; }
 bool ring_ble_connected(void) { return s_conn != BLE_HS_CONN_HANDLE_NONE; }
 
+/* Every access needs an ENCRYPTED and BONDED link (see the glasses firmware's ble_ring.c for why not AUTHEN). */
+static bool link_ok(uint16_t conn) {
+    struct ble_gap_conn_desc d;
+    return ble_gap_conn_find(conn, &d) == 0 && d.sec_state.encrypted && d.sec_state.bonded;
+}
+
 static bool pairing_active(void) { return esp_timer_get_time() < s_pairing_until_us; }
 
 bool ring_ble_bonded(void) {
@@ -49,13 +55,15 @@ static void advertise(void);
 /* ───────── GATT ───────── */
 
 static int version_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, void *arg) {
-    (void)ch; (void)ah; (void)arg;
+    (void)ah; (void)arg;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     uint8_t v[2] = {RC_PROTO_MAJOR, RC_PROTO_MINOR};
     return os_mbuf_append(c->om, v, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static int config_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, void *arg) {
-    (void)ch; (void)ah; (void)arg;
+    (void)ah; (void)arg;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     if (c->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         uint8_t b[RC_CONFIG_LEN];
         rc_config_encode(&s_cfg, b);
@@ -73,7 +81,8 @@ static int config_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *
 }
 
 static int control_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, void *arg) {
-    (void)ch; (void)ah; (void)arg;
+    (void)ah; (void)arg;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
 #if CONFIG_RING_TEST_MODE
     uint8_t b[2] = {0, 0};
     uint16_t n = OS_MBUF_PKTLEN(c->om);
@@ -93,7 +102,8 @@ static int control_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt 
 }
 
 static int battery_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, void *arg) {
-    (void)ch; (void)ah; (void)arg;
+    (void)ah; (void)arg;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     return os_mbuf_append(c->om, &s_battery, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -107,7 +117,8 @@ static int dis_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, 
 static const uint8_t hid_report_map[] = {
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0};
 static int hid_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *c, void *arg) {
-    (void)ch; (void)ah;
+    (void)ah;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     switch ((uintptr_t)arg) {
     case 0x2A4A: { static const uint8_t info[4] = {0x11, 0x01, 0x00, 0x02}; /* HID 1.11, no country, normally connectable */ return os_mbuf_append(c->om, info, 4) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
     case 0x2A4B: return os_mbuf_append(c->om, hid_report_map, sizeof hid_report_map) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -159,7 +170,7 @@ static void send_report(uint16_t usage) {
 }
 
 void ring_ble_send(const rc_event_t *ev) {
-    if (s_conn == BLE_HS_CONN_HANDLE_NONE || !s_encrypted) return; /* events only go over an encrypted, bonded link */
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE || !s_encrypted || !link_ok(s_conn)) return; /* events only go over an encrypted, bonded link */
     if (s_sub_event) {
         uint8_t b[RC_EVENT_LEN];
         rc_event_encode(ev, b);
@@ -194,6 +205,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         if (!s_encrypted) ble_gap_terminate(ev->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         break;
     case BLE_GAP_EVENT_SUBSCRIBE:
+        if (!link_ok(ev->subscribe.conn_handle)) break; /* an unbonded link cannot subscribe to anything */
         if (ev->subscribe.attr_handle == s_event_h) s_sub_event = ev->subscribe.cur_notify;
         if (ev->subscribe.attr_handle == s_battery_h) s_sub_battery = ev->subscribe.cur_notify;
         if (ev->subscribe.attr_handle == s_report_h) s_sub_report = ev->subscribe.cur_notify;
@@ -275,7 +287,7 @@ void ring_ble_forget(void) {
 }
 
 static void on_sync(void) {
-    ble_hs_id_infer_auto(0, &s_own_type);
+    ble_hs_id_infer_auto(1, &s_own_type);
     advertise();
 }
 

@@ -24,6 +24,14 @@ Plus the standard services: **Battery** (0x180F / level 0x2A19, read + notify, p
 Information** (0x180A / firmware revision string 0x2A26). The glasses read the battery and
 version at connect and show a low-battery notice.
 
+Both sides additionally check in every GATT access callback that the link is **encrypted and bonded**
+(`ble_gap_conn_find`: `sec_state.encrypted && bonded`) and answer "insufficient encryption" otherwise, so a
+connection that merely connected, or paired without bonding, can neither read nor write nor subscribe to anything.
+Both devices advertise a constant generic name ("Glasses" / "Ring"), never a personal name, and use a
+**resolvable private address** (controller privacy on ESP32-S3/C3; bonded peers resolve it with the IRK), so
+neither can be tracked by a fixed Bluetooth address. Just Works is unauthenticated: inside the pairing window
+there is no MITM protection. None of this has run on real radios yet (see `docs/bringup.md` §4.2).
+
 Characteristics that need encryption are refused (ATT "insufficient authentication") on an
 unencrypted link. **Bonding is required**; the ring accepts a bond only from a central that
 opened its pairing window (see §5) and otherwise connects only to the bonded central.
