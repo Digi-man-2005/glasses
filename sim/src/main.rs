@@ -27,6 +27,9 @@ async fn main() {
                 "long" => h.ring(RingKind::LongPress),
                 "next" => h.ring(RingKind::SwipeNext),
                 "prev" => h.ring(RingKind::SwipePrev),
+                "down" => h.ring(RingKind::PressDown),
+                "up" => h.ring(RingKind::PressUp),
+                "release" => h.ring(RingKind::LongRelease),
                 _ => println!("unknown ring kind"),
             },
             ["button", a] => match *a {

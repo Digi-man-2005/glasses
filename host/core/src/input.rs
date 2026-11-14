@@ -87,6 +87,10 @@ pub struct ModeMappingCfg {
     pub long_press: Option<Action>,
     pub swipe_next: Option<Action>,
     pub swipe_prev: Option<Action>,
+    /// Release after a long press, and the immediate press-down / press-up edges (unbound by default).
+    pub long_release: Option<Action>,
+    pub press_down: Option<Action>,
+    pub press_up: Option<Action>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -98,8 +102,8 @@ pub struct InputCfg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapping {
-    work: [Action; 5],
-    game: [Action; 5],
+    work: [Action; 8],
+    game: [Action; 8],
 }
 
 impl Mapping {
@@ -107,13 +111,28 @@ impl Mapping {
         use Action::*;
         let build = |d: [Action; 5], c: &ModeMappingCfg| {
             // order = RingKind discriminants
-            [c.tap.unwrap_or(d[0]), c.double_tap.unwrap_or(d[1]), c.long_press.unwrap_or(d[2]), c.swipe_next.unwrap_or(d[3]), c.swipe_prev.unwrap_or(d[4])]
+            [
+                c.tap.unwrap_or(d[0]),
+                c.double_tap.unwrap_or(d[1]),
+                c.long_press.unwrap_or(d[2]),
+                c.swipe_next.unwrap_or(d[3]),
+                c.swipe_prev.unwrap_or(d[4]),
+                c.long_release.unwrap_or(None),
+                c.press_down.unwrap_or(None),
+                c.press_up.unwrap_or(None),
+            ]
         };
         Mapping {
             //                       tap           double      long             next  prev
             work: build([SelectDismiss, ToggleMode, SummonAssistant, Next, Previous], &cfg.work),
             game: build([None, ToggleMode, Recentre, None, None], &cfg.game),
         }
+    }
+
+    /// The immediate-press rule: a single-press binding runs on PRESS_DOWN when nothing is bound to
+    /// double press or long press in this mode (those need classification). Same rule as the firmware.
+    pub fn tap_is_immediate(&self, mode: Mode) -> bool {
+        self.action(mode, RingKind::Tap) != Action::None && self.action(mode, RingKind::DoubleTap) == Action::None && self.action(mode, RingKind::LongPress) == Action::None
     }
 
     pub fn action(&self, mode: Mode, kind: RingKind) -> Action {
@@ -140,11 +159,30 @@ pub struct InputRouter {
     /// path is then ignored entirely.
     pub glasses_ring_connected: bool,
     last: Option<(RingKind, u64)>,
+    /// The single-press action already ran on press-down; the classified press that follows is dropped.
+    tap_fired_on_down: bool,
 }
 
 impl InputRouter {
     pub fn new() -> Self {
-        InputRouter { window_ms: 60, glasses_ring_connected: false, last: None }
+        InputRouter { window_ms: 60, glasses_ring_connected: false, last: None, tap_fired_on_down: false }
+    }
+
+    /// Apply the immediate-press rule to an accepted event. Returns the kind to map, or None when the
+    /// event must be dropped (the classified press after an immediate action).
+    pub fn resolve(&mut self, kind: RingKind, tap_is_immediate: bool) -> Option<RingKind> {
+        match kind {
+            RingKind::PressDown if tap_is_immediate => {
+                self.tap_fired_on_down = true;
+                Some(RingKind::Tap)
+            }
+            RingKind::Tap if std::mem::take(&mut self.tap_fired_on_down) => None,
+            RingKind::DoubleTap | RingKind::LongPress => {
+                self.tap_fired_on_down = false;
+                Some(kind)
+            }
+            k => Some(k),
+        }
     }
 
     /// Should this event be acted on?
@@ -190,6 +228,47 @@ mod tests {
         assert_eq!(m.action(Mode::Game, RingKind::DoubleTap), Action::ToggleMode);
         assert_eq!(m.action(Mode::Off, RingKind::Tap), Action::None);
         assert_eq!(m.action(Mode::Off, RingKind::DoubleTap), Action::ToggleMode);
+    }
+
+    #[test]
+    fn immediate_press_rule_follows_the_bindings() {
+        use Action::*;
+        // WORK default: double press and long press are bound, so a press waits for classification
+        let m = Mapping::default();
+        assert!(!m.tap_is_immediate(Mode::Work));
+        // GAME default: tap unbound -> never immediate
+        assert!(!m.tap_is_immediate(Mode::Game));
+        // tap bound, double and long unbound: immediate
+        let cfg: InputCfg = toml::from_str("[work]\ntap = \"next\"\ndouble_tap = \"none\"\nlong_press = \"none\"").unwrap();
+        let m = Mapping::from_cfg(&cfg);
+        assert!(m.tap_is_immediate(Mode::Work) && m.action(Mode::Work, RingKind::Tap) == Next);
+        // long press still bound: not immediate (it would fire as well)
+        let cfg: InputCfg = toml::from_str("[work]\ndouble_tap = \"none\"").unwrap();
+        assert!(!Mapping::from_cfg(&cfg).tap_is_immediate(Mode::Work));
+        // the new kinds exist and are unbound by default
+        let m = Mapping::default();
+        for k in [RingKind::LongRelease, RingKind::PressDown, RingKind::PressUp] {
+            assert_eq!(m.action(Mode::Work, k), None);
+        }
+        let cfg: InputCfg = toml::from_str("[game]\npress_down = \"recentre\"").unwrap();
+        assert_eq!(Mapping::from_cfg(&cfg).action(Mode::Game, RingKind::PressDown), Recentre);
+    }
+
+    #[test]
+    fn router_runs_the_press_once_and_drops_the_classified_press() {
+        let mut r = InputRouter::new();
+        // immediate: press-down becomes the tap, the classified press is swallowed, exactly once
+        assert_eq!(r.resolve(RingKind::PressDown, true), Some(RingKind::Tap));
+        assert_eq!(r.resolve(RingKind::PressUp, true), Some(RingKind::PressUp));
+        assert_eq!(r.resolve(RingKind::Tap, true), None);
+        assert_eq!(r.resolve(RingKind::Tap, true), Some(RingKind::Tap), "a later press without a press-down is not swallowed");
+        // not immediate: nothing is rewritten, the classified press acts
+        assert_eq!(r.resolve(RingKind::PressDown, false), Some(RingKind::PressDown));
+        assert_eq!(r.resolve(RingKind::Tap, false), Some(RingKind::Tap));
+        // a classification that replaces the press clears the pending swallow
+        assert_eq!(r.resolve(RingKind::PressDown, true), Some(RingKind::Tap));
+        assert_eq!(r.resolve(RingKind::DoubleTap, true), Some(RingKind::DoubleTap));
+        assert_eq!(r.resolve(RingKind::Tap, true), Some(RingKind::Tap));
     }
 
     #[test]

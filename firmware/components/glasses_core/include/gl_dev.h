@@ -4,12 +4,14 @@
 #ifndef GL_DEV_H
 #define GL_DEV_H
 #include "gl_calib.h"
+#include "rc_proto.h"
 #include "gl_drivers.h"
 #include "gl_frame.h"
 
 enum { GL_MODE_OFF = 0, GL_MODE_WORK = 1, GL_MODE_GAME = 2 };
 enum { GL_VF_AUTO = 0, GL_VF_2D = 1, GL_VF_SBS = 2 };
-enum { GL_RING_TAP = 0, GL_RING_DOUBLE = 1, GL_RING_LONG = 2, GL_RING_NEXT = 3, GL_RING_PREV = 4, GL_RING_KINDS = 5 };
+enum { GL_RING_TAP = 0, GL_RING_DOUBLE = 1, GL_RING_LONG = 2, GL_RING_NEXT = 3, GL_RING_PREV = 4,
+       GL_RING_LONG_RELEASE = 5, GL_RING_DOWN = 6, GL_RING_UP = 7, GL_RING_KINDS = 8 };
 enum { GL_BTN_PRESS = 0, GL_BTN_RELEASE = 1, GL_BTN_CLICK = 2, GL_BTN_DOUBLE = 3, GL_BTN_LONG = 4 };
 enum { GL_ST_OK = 0, GL_ST_UNKNOWN_MSG = 1, GL_ST_BAD_LENGTH = 2, GL_ST_BAD_ARG = 3, GL_ST_UNSUPPORTED = 4, GL_ST_BUSY = 5, GL_ST_HW = 6, GL_ST_THERMAL = 7, GL_ST_FLASH = 8 };
 enum { GL_ACT_NONE = 0, GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN, GL_ACT_SLEEP_WAKE };
@@ -59,6 +61,9 @@ struct gl_dev {
     uint32_t lease_expires; /* valid when host_owned */
 
     uint8_t mapping[GL_RING_KINDS]; /* GL_ACT_*; flash-backed */
+    rc_seq_t ring_seq;              /* ring event sequence tracking (drops reconnect replays) */
+    bool tap_fired_on_down;         /* the immediate action already ran; swallow the classified press */
+    uint32_t tap_fired_at;
 
     uint16_t cap_permille;
     uint32_t last_thermal_step;
@@ -89,6 +94,15 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
 void gl_dev_handle(gl_dev_t *d, uint32_t now_ms, const gl_frame_t *req, uint8_t *resp, size_t *resp_len);
 /* Ring or button input. Ownership rule: hosted -> forward, standalone -> act. */
 void gl_dev_ring_input(gl_dev_t *d, uint32_t now_ms, uint8_t kind);
+/* A ring protocol event (protocol/ring.md) from any adapter. Drops a repeated sequence number, maps
+ * the kind to a glasses RING_EVENT kind, and applies the ownership rule (hosted: forward everything;
+ * standalone: act on the mapping). Single-press actions bound with nothing on double press or
+ * long press run immediately on PRESS_DOWN; every other binding waits for classification. */
+void gl_dev_ring_event(gl_dev_t *d, uint32_t now_ms, const rc_event_t *ev);
+/* Forget the ring sequence state (new connection): the first event of a new link is always accepted. */
+void gl_dev_ring_link_reset(gl_dev_t *d);
+/* Edit the ring mapping (kind -> GL_ACT_*). Persisted. -1 on a bad kind/action. */
+int gl_dev_set_mapping(gl_dev_t *d, uint8_t kind, uint8_t action);
 void gl_dev_button_input(gl_dev_t *d, uint32_t now_ms, uint8_t action);
 /* Lease expiry and thermal policy. Call every ~100 ms. */
 void gl_dev_tick(gl_dev_t *d, uint32_t now_ms);

@@ -1122,8 +1122,15 @@ impl Daemon {
         if self.calibration_input(ev.kind).await {
             return;
         }
-        let action = self.0.mapping.action(self.mode(), ev.kind);
-        self.emit("ring_event", json!({"kind": ev.kind, "source": ev.source, "action": action, "mode": self.mode()}));
+        // single-press actions run on press-down when nothing is bound to double/long press
+        let mode = self.mode();
+        let immediate = self.0.mapping.tap_is_immediate(mode);
+        let Some(kind) = self.0.router.lock().unwrap().resolve(ev.kind, immediate) else {
+            debug!(?ev, "classified press dropped: its action already ran on press-down");
+            return;
+        };
+        let action = self.0.mapping.action(mode, kind);
+        self.emit("ring_event", json!({"kind": ev.kind, "source": ev.source, "action": action, "mode": mode}));
         if let Err(e) = self.perform(action).await {
             warn!(error = %e, ?action, "input action failed");
         }
@@ -1242,6 +1249,8 @@ impl Daemon {
                 RingKind::Tap => s.toggle_axis(),
                 RingKind::DoubleTap => s.switch_eye(),
                 RingKind::LongPress => finish = true,
+                // raw edges and the long-press release are not calibration controls
+                RingKind::LongRelease | RingKind::PressDown | RingKind::PressUp => return false,
             }
             (Self::calib_view(s), s.working.clone(), finish)
         };

@@ -82,7 +82,9 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
     d->thermal_hysteresis_x10 = 30;
     d->thermal_step_ms = 5000;
     d->start_ms = now_ms;
-    static const uint8_t def_map[GL_RING_KINDS] = {GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_SLEEP_WAKE, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN};
+    /* press = cycle dimming, double = toggle 2D/SBS, long = sleep/wake, swipe up/down = brightness +/-,
+     * long release / press down / press up unbound */
+    static const uint8_t def_map[GL_RING_KINDS] = {GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_SLEEP_WAKE, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN, GL_ACT_NONE, GL_ACT_NONE, GL_ACT_NONE};
     memcpy(d->mapping, def_map, sizeof def_map);
     gl_calib_defaults(&d->ram_calib);
     int cr = d->drv.store.load_calib ? d->drv.store.load_calib(d->drv.store.ctx, &d->flash_calib) : -1;
@@ -190,6 +192,55 @@ void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
         return;
     }
     apply_local(d, d->mapping[kind]);
+}
+
+/* The immediate-press rule: a single-press binding fires on PRESS_DOWN only when nothing is bound to
+ * double press or long press (those need classification and would otherwise also fire). */
+static bool tap_is_immediate(const gl_dev_t *d) {
+    return d->mapping[GL_RING_TAP] != GL_ACT_NONE && d->mapping[GL_RING_DOUBLE] == GL_ACT_NONE && d->mapping[GL_RING_LONG] == GL_ACT_NONE;
+}
+
+int gl_dev_set_mapping(gl_dev_t *d, uint8_t kind, uint8_t action) {
+    if (kind >= GL_RING_KINDS || action > GL_ACT_SLEEP_WAKE) return -1;
+    d->mapping[kind] = action;
+    mark_dirty(d); /* flash-backed, written after the coalescing window */
+    return 0;
+}
+
+void gl_dev_ring_link_reset(gl_dev_t *d) { memset(&d->ring_seq, 0, sizeof d->ring_seq); }
+
+void gl_dev_ring_event(gl_dev_t *d, uint32_t now, const rc_event_t *ev) {
+    d->last_now = now;
+    check_lease(d, now);
+    if (ev->kind >= RC_EV_COUNT) return;
+    if (rc_seq_accept(&d->ring_seq, ev->seq) == RC_SEQ_DUPLICATE) return; /* replayed after a reconnect: never handled twice */
+    uint8_t g = rc_to_glasses_kind((rc_ev_t)ev->kind);
+    if (d->host_owned) { /* HOSTED: forward every kind, the host's mapping decides (it applies the same rule) */
+        gl_dev_ring_input(d, now, g);
+        return;
+    }
+    switch (ev->kind) {
+    case RC_EV_PRESS_DOWN:
+        if (tap_is_immediate(d)) {
+            d->tap_fired_on_down = true;
+            d->tap_fired_at = now;
+            apply_local(d, d->mapping[GL_RING_TAP]);
+        }
+        apply_local(d, d->mapping[GL_RING_DOWN]);
+        break;
+    case RC_EV_PRESS:
+        if (d->tap_fired_on_down) { d->tap_fired_on_down = false; break; } /* already ran on PRESS_DOWN */
+        apply_local(d, d->mapping[GL_RING_TAP]);
+        break;
+    case RC_EV_DOUBLE_PRESS:
+    case RC_EV_LONG_PRESS_START:
+        d->tap_fired_on_down = false; /* the classification replaced the single press */
+        apply_local(d, d->mapping[g]);
+        break;
+    default:
+        apply_local(d, d->mapping[g]);
+        break;
+    }
 }
 
 void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {

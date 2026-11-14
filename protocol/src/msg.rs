@@ -22,7 +22,7 @@ macro_rules! u8_enum {
 u8_enum!(Mode { Off = 0, Work = 1, Game = 2 });
 u8_enum!(VideoFormat { Auto = 0, TwoD = 1, Sbs = 2 });
 u8_enum!(Detected { None = 0, TwoD = 1, Sbs = 2 });
-u8_enum!(RingKind { Tap = 0, DoubleTap = 1, LongPress = 2, SwipeNext = 3, SwipePrev = 4 });
+u8_enum!(RingKind { Tap = 0, DoubleTap = 1, LongPress = 2, SwipeNext = 3, SwipePrev = 4, LongRelease = 5, PressDown = 6, PressUp = 7 });
 u8_enum!(ButtonAction { Press = 0, Release = 1, Click = 2, Double = 3, Long = 4 });
 u8_enum!(ThermalLevel { Clear = 0, Reduced = 1, Critical = 2 });
 

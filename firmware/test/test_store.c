@@ -275,6 +275,25 @@ static void test_device_remembers_settings_and_survives_power_cuts(void) {
     }
 }
 
+static void test_ring_mapping_persists(void) {
+    fsim_t f; fsim_init(&f, 11);
+    gl_flashstore_t fs; gl_flash_t fl;
+    boot(&f, &fs, &fl, 0);
+    CHECK(dev.mapping[GL_RING_TAP] == GL_ACT_CYCLE_DIMMING && dev.mapping[GL_RING_DOWN] == GL_ACT_NONE);
+    CHECK(gl_dev_set_mapping(&dev, GL_RING_DOUBLE, GL_ACT_NONE) == 0 && gl_dev_set_mapping(&dev, GL_RING_UP, GL_ACT_SLEEP_WAKE) == 0);
+    gl_dev_tick(&dev, 10000);
+    boot(&f, &fs, &fl, 20000);
+    CHECK(dev.mapping[GL_RING_DOUBLE] == GL_ACT_NONE && dev.mapping[GL_RING_UP] == GL_ACT_SLEEP_WAKE && dev.mapping[GL_RING_TAP] == GL_ACT_CYCLE_DIMMING);
+    /* an older store that only knew 5 kinds keeps defaults for the new ones; an invalid action falls back to the default */
+    gl_flashstore_t fs2; gl_flash_t fl2 = fsim_ops(&f); gl_flashstore_init(&fs2, &fl2);
+    gl_store_t st; gl_store_bind(&st, &fs2);
+    gl_settings_t old; gl_settings_defaults(&old);
+    old.dimming = 333; old.mapping_n = 5; old.mapping[0] = GL_ACT_BRIGHTNESS_UP; old.mapping[1] = 99; /* 99: invalid */
+    CHECK(st.save_settings(st.ctx, &old) == 0);
+    boot(&f, &fs, &fl, 30000);
+    CHECK(dev.mapping[0] == GL_ACT_BRIGHTNESS_UP && dev.mapping[1] == GL_ACT_TOGGLE_VIDEO && dev.mapping[GL_RING_UP] == GL_ACT_NONE && dev.dimming == 333);
+}
+
 static void test_device_calibration_survives_a_cut_and_reports_flash_errors(void) {
     fsim_t f; fsim_init(&f, 4);
     gl_flashstore_t fs; gl_flash_t fl;
@@ -341,6 +360,7 @@ int main(void) {
     test_wear_is_balanced();
     test_settings_codec();
     test_device_remembers_settings_and_survives_power_cuts();
+    test_ring_mapping_persists();
     test_device_calibration_survives_a_cut_and_reports_flash_errors();
     test_device_settings_corruption_reports_fault_and_recovers();
     printf("%d checks, %d failures\n", checks, failures);

@@ -7,6 +7,7 @@
 #include "gl_calib.h"
 #include "gl_dev.h"
 #include "gl_frame.h"
+#include "rc_gesture.h"
 #include "vectors_gen.h"
 
 static int failures, checks;
@@ -467,6 +468,95 @@ static void test_boot(void) {
     lat_panel = 1000;
 }
 
+/* ---- ring events: sequence, mapping, the immediate-press rule ---- */
+static rc_event_t rev(uint8_t seq, rc_ev_t k, uint32_t t) { rc_event_t e = {seq, (uint8_t)k, t, 0}; return e; }
+
+/* Run a button timeline through the recogniser and into the device; returns the time of each dimming change. */
+static int run_ring_timeline(const uint32_t (*edges)[2], int n_edges, uint32_t until, uint32_t *change_at, int max_changes) {
+    rc_config_t cfg; rc_config_defaults(&cfg);
+    rc_gesture_t g; rc_gesture_init(&g, &cfg);
+    bool level = false; uint8_t seq = 0; int changes = 0; uint16_t last = dev.dimming;
+    for (uint32_t t = 0; t <= until; t++) {
+        for (int k = 0; k < n_edges; k++) if (edges[k][0] == t) level = edges[k][1] != 0;
+        rc_ev_t ev[RC_GESTURE_MAX_EVENTS];
+        int n = rc_gesture_update(&g, t, level, ev);
+        for (int j = 0; j < n; j++) {
+            rc_event_t e = rev(seq++, ev[j], t);
+            gl_dev_ring_event(&dev, t, &e);
+        }
+        if (dev.dimming != last) { if (changes < max_changes) change_at[changes] = t; changes++; last = dev.dimming; }
+    }
+    return changes;
+}
+
+static void test_ring_events(void) {
+    uint32_t at[8];
+    const uint32_t single[][2] = {{100, 1}, {200, 0}};
+    const uint32_t dbl[][2] = {{100, 1}, {160, 0}, {250, 1}, {310, 0}};
+    const uint32_t lng[][2] = {{100, 1}, {1000, 0}};
+
+    /* defaults: double + long are bound, so a single press waits for classification (no early action) */
+    fresh();
+    CHECK(run_ring_timeline(single, 2, 1000, at, 8) == 1 && at[0] >= 200 + 300);
+    fresh();
+    CHECK(run_ring_timeline(dbl, 4, 1000, at, 8) == 0); /* double press = toggle video, no dimming change */
+    CHECK(dev.video_setting == GL_VF_SBS || dev.video_setting == GL_VF_2D);
+
+    /* long press unbound but double bound: still waits (the double press needs the window) */
+    fresh(); dev.mapping[GL_RING_LONG] = GL_ACT_NONE;
+    CHECK(run_ring_timeline(single, 2, 1000, at, 8) == 1 && at[0] >= 500);
+
+    /* nothing on double press or long press: the single press runs IMMEDIATELY on press-down, once */
+    fresh(); dev.mapping[GL_RING_DOUBLE] = GL_ACT_NONE; dev.mapping[GL_RING_LONG] = GL_ACT_NONE;
+    CHECK(run_ring_timeline(single, 2, 1000, at, 8) == 1 && at[0] >= 100 && at[0] <= 130);
+    CHECK(!dev.tap_fired_on_down); /* the classified press consumed the flag */
+    /* two quick presses are two actions (one per press-down), the DOUBLE_PRESS itself is not bound */
+    fresh(); dev.mapping[GL_RING_DOUBLE] = GL_ACT_NONE; dev.mapping[GL_RING_LONG] = GL_ACT_NONE;
+    CHECK(run_ring_timeline(dbl, 4, 1000, at, 8) == 2);
+    CHECK(!dev.tap_fired_on_down);
+    /* a held button runs the action once on press-down; long press / release are unbound and do nothing */
+    fresh(); dev.mapping[GL_RING_DOUBLE] = GL_ACT_NONE; dev.mapping[GL_RING_LONG] = GL_ACT_NONE;
+    CHECK(run_ring_timeline(lng, 2, 1500, at, 8) == 1);
+
+    /* sequence numbers: a replayed event is dropped, a new link starts clean */
+    fresh();
+    rc_event_t e = rev(7, RC_EV_PRESS, 1000);
+    gl_dev_ring_event(&dev, 1000, &e);
+    CHECK(dev.dimming == 333);
+    gl_dev_ring_event(&dev, 1001, &e); /* replay after reconnect */
+    CHECK(dev.dimming == 333);
+    e = rev(9, RC_EV_PRESS, 1500); /* seq 8 was lost */
+    gl_dev_ring_event(&dev, 1500, &e);
+    CHECK(dev.dimming == 666 && dev.ring_seq.lost == 1);
+    gl_dev_ring_link_reset(&dev);
+    e = rev(9, RC_EV_PRESS, 2000);
+    gl_dev_ring_event(&dev, 2000, &e);
+    CHECK(dev.dimming == 1000);
+    rc_event_t bad = {0, 99, 0, 0};
+    gl_dev_ring_event(&dev, 2100, &bad);
+    CHECK(dev.dimming == 1000);
+
+    /* swipes and release kinds through the mapping */
+    fresh(); dev.brightness_req = 500;
+    e = rev(0, RC_EV_SWIPE_UP, 10); gl_dev_ring_event(&dev, 10, &e);
+    CHECK(dev.brightness_req == 600);
+    e = rev(1, RC_EV_SWIPE_DOWN, 20); gl_dev_ring_event(&dev, 20, &e);
+    CHECK(dev.brightness_req == 500);
+    CHECK(gl_dev_set_mapping(&dev, GL_RING_LONG_RELEASE, GL_ACT_SLEEP_WAKE) == 0);
+    e = rev(2, RC_EV_LONG_PRESS_RELEASE, 30); gl_dev_ring_event(&dev, 30, &e);
+    CHECK(!dev.panel_on);
+    CHECK(gl_dev_set_mapping(&dev, 8, GL_ACT_NONE) < 0 && gl_dev_set_mapping(&dev, 0, 99) < 0);
+
+    /* HOSTED: every kind is forwarded with its glasses kind, nothing is acted on, replays still dropped */
+    fresh(); claim(0); nev = 0;
+    for (int k = 0; k < RC_EV_COUNT; k++) { e = rev((uint8_t)k, (rc_ev_t)k, 100 + (uint32_t)k); gl_dev_ring_event(&dev, 100 + (uint32_t)k, &e); }
+    CHECK(nev == RC_EV_COUNT && dev.dimming == 0 && dev.panel_on);
+    for (int k = 0; k < RC_EV_COUNT; k++) CHECK(evs[k].msg == GL_EV_RING && evs[k].p[0] == rc_to_glasses_kind((rc_ev_t)k));
+    nev = 0;
+    e = rev(7, RC_EV_PRESS_UP, 120); gl_dev_ring_event(&dev, 120, &e); /* replay of seq 7 */
+    CHECK(nev == 0);
+}
+
 static void test_imu_rate(void) {
     /* the anchor's 8 ms head-motion budget needs >= 200 Hz: default 400, never below 200, never above 400 */
     uint8_t b[3];
@@ -499,6 +589,7 @@ int main(void) {
     test_imu_rate();
     test_handover();
     test_boot();
+    test_ring_events();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

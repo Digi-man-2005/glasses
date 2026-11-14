@@ -16,13 +16,13 @@ pub enum StandaloneAction {
 
 /// Flash-stored ring mapping (spec §9). Default per spec §5.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RingMapping(pub [StandaloneAction; 5]);
+pub struct RingMapping(pub [StandaloneAction; 8]);
 
 impl Default for RingMapping {
     fn default() -> Self {
         use StandaloneAction::*;
-        // order = RingKind discriminants: tap, double, long, swipe next, swipe prev
-        RingMapping([CycleDimming, ToggleVideo, SleepWake, BrightnessUp, BrightnessDown])
+        // order = RingKind discriminants: tap, double, long, swipe next, swipe prev, long release, press down, press up
+        RingMapping([CycleDimming, ToggleVideo, SleepWake, BrightnessUp, BrightnessDown, None, None, None])
     }
 }
 
@@ -64,6 +64,7 @@ pub struct DeviceModel {
     lease_ms: u16,
     lease_expires: Option<u64>,
     last_slow_tick: u64,
+    tap_fired_on_down: bool,
     pub ring_connected: bool,
     cap_permille: u16,
     last_thermal_step: Option<u64>,
@@ -97,6 +98,7 @@ impl DeviceModel {
             lease_ms: 0,
             lease_expires: None,
             last_slow_tick: 0,
+            tap_fired_on_down: false,
             ring_connected: true,
             cap_permille: 1000,
             last_thermal_step: None,
@@ -344,9 +346,34 @@ impl DeviceModel {
         if self.host_owned {
             return vec![Event::Ring { kind, ts_ms: now_ms as u32 }];
         }
-        let action = self.mapping.0[kind as usize];
-        self.apply_local(action);
+        // The immediate-press rule (same as the firmware): a single-press action runs on PRESS_DOWN when
+        // nothing is bound to double press or long press; the classified press that follows is swallowed.
+        match kind {
+            RingKind::PressDown => {
+                if self.tap_is_immediate() {
+                    self.tap_fired_on_down = true;
+                    self.apply_local(self.mapping.0[RingKind::Tap as usize]);
+                }
+                self.apply_local(self.mapping.0[RingKind::PressDown as usize]);
+            }
+            RingKind::Tap => {
+                if std::mem::take(&mut self.tap_fired_on_down) {
+                    return vec![];
+                }
+                self.apply_local(self.mapping.0[RingKind::Tap as usize]);
+            }
+            RingKind::DoubleTap | RingKind::LongPress => {
+                self.tap_fired_on_down = false;
+                self.apply_local(self.mapping.0[kind as usize]);
+            }
+            _ => self.apply_local(self.mapping.0[kind as usize]),
+        }
         vec![]
+    }
+
+    fn tap_is_immediate(&self) -> bool {
+        let m = &self.mapping.0;
+        m[RingKind::Tap as usize] != StandaloneAction::None && m[RingKind::DoubleTap as usize] == StandaloneAction::None && m[RingKind::LongPress as usize] == StandaloneAction::None
     }
 
     pub fn button_input(&mut self, now_ms: u64, action: ButtonAction) -> Vec<Event> {
@@ -460,6 +487,32 @@ mod tests {
         // events act locally again
         assert!(m.ring_input(4000, RingKind::DoubleTap).is_empty());
         assert_eq!(m.video_setting(), VideoFormat::Sbs);
+    }
+
+    #[test]
+    fn immediate_press_rule_in_standalone() {
+        // defaults (double + long bound): press-down does nothing, the classified press acts
+        let mut m = model();
+        m.ring_input(10, RingKind::PressDown);
+        assert_eq!(m.dimming(), 0);
+        m.ring_input(310, RingKind::Tap);
+        assert_eq!(m.dimming(), 333);
+        // double + long unbound: the press acts on press-down, the classified press is swallowed
+        let mut m = model();
+        m.mapping.0[RingKind::DoubleTap as usize] = StandaloneAction::None;
+        m.mapping.0[RingKind::LongPress as usize] = StandaloneAction::None;
+        m.ring_input(10, RingKind::PressDown);
+        assert_eq!(m.dimming(), 333);
+        m.ring_input(20, RingKind::PressUp);
+        m.ring_input(310, RingKind::Tap);
+        assert_eq!(m.dimming(), 333, "the classified press must not act twice");
+        // hosted: every kind is forwarded, nothing acted on
+        let mut m = model();
+        claim(&mut m, 0);
+        for k in [RingKind::PressDown, RingKind::PressUp, RingKind::Tap, RingKind::LongRelease] {
+            assert_eq!(m.ring_input(5, k).len(), 1);
+        }
+        assert_eq!(m.dimming(), 0);
     }
 
     #[test]

@@ -144,7 +144,7 @@ No 3DoF anchor without a host.
 | 0x0102 | `THERMAL_WARNING` | `temp_c_x10 i16, level u8 (0 clear,1 reduced,2 critical), cap_permille u16` |
 | 0x0103 | `FAULT` | `code u16, detail u32` (1 panel,2 bridge,3 dimmer,4 imu,5 flash,6 wdt) |
 | 0x0104 | `VIDEO_FORMAT_CHANGED` | `detected u8, width u16, height u16, hz u16` |
-| 0x0105 | `RING_EVENT` | `kind u8, ts_ms u32` — kinds: 0 tap,1 double tap,2 long press,3 swipe next,4 swipe prev |
+| 0x0105 | `RING_EVENT` | `kind u8, ts_ms u32` — kinds: 0 tap,1 double tap,2 long press,3 swipe next,4 swipe prev, 5 long press release, 6 press down, 7 press up (5-7 added in 1.1, hosts ignore unknown kinds). See `ring.md` |
 | 0x0106 | `IMU_SAMPLE` (**simulator only**) | same body as HID report |
 
 Button→ring-kind mapping in firmware: click = tap, double = double tap, long = long press.
