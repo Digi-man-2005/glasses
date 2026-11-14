@@ -221,7 +221,8 @@ impl From<OverlayError> for RpcError {
 struct State {
     video: (Option<Detected>, u16, u16, u16),
     video_setting: Option<VideoFormat>,
-    thermal: Option<(ThermalLevel, u16, i16)>,
+    /// Refresh ceiling imposed by the thermal policy (None = no cap).
+    thermal_cap_hz: Option<u16>,
     ring_on_glasses: bool,
     /// The ring link as last reported by the glasses (steady states only).
     ring: Option<RingStatus>,
@@ -261,6 +262,7 @@ pub struct Inner {
     capture_report: Mutex<Option<(Instant, Value)>>,
     orient: broadcast::Sender<OrientMsg>,
     anchor_report: Mutex<Option<(Instant, Value)>>,
+    thermal: Mutex<crate::thermal::ThermalPolicy>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
@@ -329,6 +331,7 @@ impl Daemon {
             capture_report: Mutex::new(None),
             orient: broadcast::channel(64).0,
             anchor_report: Mutex::new(None),
+            thermal: Mutex::new(crate::thermal::ThermalPolicy::new(cfg.thermal.clone())),
             frame_stats: Mutex::new(None),
             cfg,
         };
@@ -337,6 +340,7 @@ impl Daemon {
         d.load_initial_layout();
         d.spawn_input_loop(input_rx);
         d.spawn_overlay_expiry();
+        d.spawn_thermal_poll();
         (d, comp_rx)
     }
 
@@ -483,6 +487,15 @@ impl Daemon {
     }
 
     async fn on_connected(&self, c: &Arc<DeviceClient>) -> Result<(), RpcError> {
+        // the glasses may have changed state while we were away: re-derive from their next events and the temperature
+        self.0.thermal.lock().unwrap().reconnected();
+        self.0.state.lock().unwrap().thermal_cap_hz = None;
+        {
+            let t = c.info.state.temp_c_x10;
+            if t != 0x7FFF {
+                let _ = self.0.thermal.lock().unwrap().on_temp(t, self.now_s());
+            }
+        }
         c.call(Request::HostClaim { lease_ms: self.0.cfg.device.lease_ms }).await?;
         self.sync_calibration(c).await;
         // Restore the mode we were in before an unplug, else enter the start mode.
@@ -541,6 +554,99 @@ impl Daemon {
         };
         *self.0.calib_cache.lock().unwrap() = current.clone();
         self.send_offsets(current.offsets).await;
+    }
+
+    // ───────────────────────── thermal ─────────────────────────
+
+    fn now_s(&self) -> u64 {
+        self.0.start.elapsed().as_secs()
+    }
+
+    async fn on_thermal(&self, level: ThermalLevel, cap_permille: u16, temp_x10: i16) {
+        let notice = self.0.thermal.lock().unwrap().on_event(level, cap_permille, temp_x10, self.now_s());
+        self.emit("thermal_warning", json!({"level": level, "temp_c": temp_x10 as f32 / 10.0, "brightness_cap_permille": cap_permille}));
+        if let Some(n) = notice {
+            let now = self.now_ms();
+            self.0.overlay.lock().unwrap().notify(n, 7000, now);
+            self.push_overlay();
+        }
+        self.apply_thermal().await;
+    }
+
+    async fn on_temperature(&self, temp_x10: i16) {
+        let notice = self.0.thermal.lock().unwrap().on_temp(temp_x10, self.now_s());
+        if let Some(n) = notice {
+            let now = self.now_ms();
+            self.0.overlay.lock().unwrap().notify(n, 7000, now);
+            self.push_overlay();
+            self.apply_thermal().await;
+        }
+    }
+
+    /// Make the host follow the policy: the persistent indicator, the refresh ceiling, the anchor.
+    async fn apply_thermal(&self) {
+        let d = self.0.thermal.lock().unwrap().decision();
+        // persistent indicator
+        {
+            let mut o = self.0.overlay.lock().unwrap();
+            match &d.indicator {
+                Some(t) => {
+                    let _ = o.show_card(Some("thermal".into()), CardStyle::Strip, "Thermal".into(), t.clone(), None, None, self.now_ms());
+                }
+                None => {
+                    let _ = o.dismiss_card("thermal");
+                }
+            }
+        }
+        self.push_overlay();
+        // refresh ceiling: re-apply the current mode's refresh through the cap
+        let changed = {
+            let mut st = self.0.state.lock().unwrap();
+            let c = st.thermal_cap_hz != d.refresh_cap_hz;
+            st.thermal_cap_hz = d.refresh_cap_hz;
+            c
+        };
+        if changed {
+            let (mode, base) = {
+                let mm = self.0.modes.lock().await;
+                (mm.current(), mm.bundle(mm.current()))
+            };
+            if mode != Mode::Off {
+                if let Ok(dev) = self.device().await {
+                    let _ = self.exec_step(&dev, &Step::Refresh { hz: base.refresh_hz, vrr: base.vrr }).await;
+                }
+            }
+        }
+        // the anchor is not allowed while hot
+        if !d.anchor_allowed && self.0.anchor.load(Ordering::SeqCst) {
+            let _ = self.set_anchor(false).await;
+        }
+    }
+
+    pub fn thermal_report(&self) -> Value {
+        let t = self.0.thermal.lock().unwrap();
+        let d = t.decision();
+        json!({
+            "level": t.level(), "cap_permille": t.cap_permille(), "temp_c": t.temp_c(), "assumed": t.assumed(),
+            "refresh_cap_hz": d.refresh_cap_hz, "anchor_allowed": d.anchor_allowed, "indicator": d.indicator,
+            "history": t.history().map(|(s, v)| json!([s, *v as f32 / 10.0])).collect::<Vec<_>>(),
+        })
+    }
+
+    fn spawn_thermal_poll(&self) {
+        let d = self.clone();
+        let every = Duration::from_secs(self.0.cfg.thermal.poll_s.max(1));
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(every);
+            loop {
+                iv.tick().await;
+                if let Ok(info) = d.device_info().await {
+                    if info.state.temp_c_x10 != 0x7FFF {
+                        d.on_temperature(info.state.temp_c_x10).await;
+                    }
+                }
+            }
+        });
     }
 
     // ───────────────────────── ring link ─────────────────────────
@@ -650,15 +756,7 @@ impl Daemon {
                     self.inject(InputEvent { kind, source: Source::Glasses });
                 }
             }
-            Event::Thermal { temp_c_x10, level, cap_permille } => {
-                self.0.state.lock().unwrap().thermal = if level == ThermalLevel::Clear { None } else { Some((level, cap_permille, temp_c_x10)) };
-                self.emit("thermal_warning", json!({"level": level, "temp_c": temp_c_x10 as f32 / 10.0, "brightness_cap_permille": cap_permille}));
-                if level != ThermalLevel::Clear {
-                    let now = self.now_ms();
-                    self.0.overlay.lock().unwrap().notify(format!("Thermal: brightness limited to {}%", cap_permille / 10), 6000, now);
-                    self.push_overlay();
-                }
-            }
+            Event::Thermal { temp_c_x10, level, cap_permille } => self.on_thermal(level, cap_permille, temp_c_x10).await,
             Event::RingStatus(s) => self.on_ring_status(s).await,
             Event::Fault { code, detail } => {
                 error!(code, detail, "device fault");
@@ -763,6 +861,11 @@ impl Daemon {
                 self.0.state.lock().unwrap().video_setting = Some(*f);
             }
             Step::Refresh { hz, vrr } => {
+                // a thermal cap lowers what the mode asked for; the mode's own value is never overwritten
+                let hz = &{
+                    let cap = self.0.state.lock().unwrap().thermal_cap_hz;
+                    cap.map_or(*hz, |c| (*hz).min(c))
+                };
                 {
                     let mut st = self.0.state.lock().unwrap();
                     st.refresh_hz = *hz;
@@ -972,6 +1075,9 @@ impl Daemon {
     pub async fn set_anchor(&self, on: bool) -> Result<Option<String>, RpcError> {
         if self.mode() != Mode::Game {
             return Err(RpcError::App("the 3DoF anchor is only available in GAME mode".into()));
+        }
+        if on && !self.0.thermal.lock().unwrap().decision().anchor_allowed {
+            return Err(RpcError::App("the 3DoF anchor is not available while the glasses are hot".into()));
         }
         let d = self.device().await?;
         d.call(Request::ImuEnable { enable: on, rate_hz: 0 }).await?;
@@ -1467,7 +1573,7 @@ impl Daemon {
             "video": {"detected": st.video.0, "width": st.video.1, "height": st.video.2, "hz": st.video.3, "setting": st.video_setting, "output_sbs": drop_lock_sbs(&st),
                 "mismatch": video::check(st.video_setting, st.video.0).map(|m| json!({"setting": m.setting, "detected": m.detected, "message": m.message(), "warned": st.mismatch_warned}))},
             "refresh_hz": st.refresh_hz,
-            "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
+            "thermal": self.thermal_report(),
             "display_warning": st.display_warning,
             "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
             "ring": st.ring.as_ref().map(|r| json!({"state": r.state, "name": r.name, "battery": r.battery, "window_s": r.window_s})),

@@ -75,6 +75,7 @@ pub struct Config {
     pub imu: ImuCfg,
     pub display: crate::fov::DisplayCfg,
     pub work: crate::worklayout::WorkCfg,
+    pub thermal: crate::thermal::ThermalCfg,
     /// Override of the per-user config directory (calibration, token).
     pub config_dir: Option<PathBuf>,
 }

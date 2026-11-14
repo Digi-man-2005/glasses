@@ -97,6 +97,9 @@ impl Default for ModelConfig {
 pub const DIM_STEPS: [u16; 4] = [0, 333, 666, 1000];
 const BRIGHTNESS_STEP: i32 = 100;
 const MIN_CAP: u16 = 200;
+/// Above limit + 10 C the panel powers off; it returns below limit - 5 C (firmware `GL_THERMAL_*_DELTA_X10`).
+const SHUTDOWN_DELTA_X10: i16 = 100;
+const RESUME_DELTA_X10: i16 = 50;
 const SLOW_TICK_MS: u64 = 50;
 
 pub struct DeviceModel {
@@ -122,6 +125,8 @@ pub struct DeviceModel {
     lease_expires: Option<u64>,
     last_slow_tick: u64,
     tap_fired_on_down: bool,
+    thermal_shutdown: bool,
+    thermal_recovering: bool,
     pub ring_connected: bool,
     cap_permille: u16,
     last_thermal_step: Option<u64>,
@@ -160,6 +165,8 @@ impl DeviceModel {
             lease_expires: None,
             last_slow_tick: 0,
             tap_fired_on_down: false,
+            thermal_shutdown: false,
+            thermal_recovering: false,
             ring_connected: true,
             cap_permille: 1000,
             last_thermal_step: None,
@@ -186,6 +193,14 @@ impl DeviceModel {
     pub fn mode(&self) -> Mode {
         self.mode
     }
+    pub fn thermal_shutdown(&self) -> bool {
+        self.thermal_shutdown
+    }
+
+    pub fn cap_permille(&self) -> u16 {
+        self.cap_permille
+    }
+
     pub fn panel_on(&self) -> bool {
         self.panel_on
     }
@@ -290,6 +305,9 @@ impl DeviceModel {
                 ok(B::Applied(self.dimming))
             }
             Request::SetPanelPower(on) => {
+                if self.thermal_shutdown && on {
+                    return (Status::Thermal, B::Empty, vec![]);
+                }
                 self.panel_on = on;
                 ok(B::Empty)
             }
@@ -428,7 +446,9 @@ impl DeviceModel {
             self.dimming = self.persisted_dimming;
             self.video_setting = VideoFormat::Auto;
             self.imu_enabled = false;
-            self.panel_on = true;
+            if !self.thermal_shutdown {
+                self.panel_on = true;
+            }
         }
     }
 
@@ -602,7 +622,11 @@ impl DeviceModel {
             }
             BrightnessUp => self.brightness_req = (self.brightness_req as i32 + BRIGHTNESS_STEP).clamp(0, 1000) as u16,
             BrightnessDown => self.brightness_req = (self.brightness_req as i32 - BRIGHTNESS_STEP).clamp(0, 1000) as u16,
-            SleepWake => self.panel_on = !self.panel_on,
+            SleepWake => {
+                if !self.thermal_shutdown {
+                    self.panel_on = !self.panel_on
+                }
+            }
         }
     }
 
@@ -622,6 +646,46 @@ impl DeviceModel {
         }
         let over = self.temp_x10 > self.cfg.thermal_limit_x10;
         let due = self.last_thermal_step.map_or(true, |t| now_ms - t >= self.cfg.thermal_step_ms);
+        // hard stop: far over the limit the panel goes off and stays off until it has really cooled
+        if !self.thermal_shutdown && self.temp_x10 > self.cfg.thermal_limit_x10 + SHUTDOWN_DELTA_X10 {
+            self.thermal_shutdown = true;
+            self.thermal_recovering = false;
+            self.cap_permille = MIN_CAP;
+            self.panel_on = false;
+            ev.push(Event::Thermal { temp_c_x10: self.temp_x10, level: ThermalLevel::Shutdown, cap_permille: self.cap_permille });
+            return ev;
+        }
+        if self.thermal_shutdown {
+            if self.temp_x10 <= self.cfg.thermal_limit_x10 - RESUME_DELTA_X10 {
+                self.thermal_shutdown = false;
+                self.thermal_recovering = true; // never straight back to full brightness
+                self.last_thermal_step = Some(now_ms);
+                self.cap_permille = MIN_CAP;
+                self.panel_on = true;
+                ev.push(Event::Thermal { temp_c_x10: self.temp_x10, level: ThermalLevel::Critical, cap_permille: self.cap_permille });
+            }
+            return ev;
+        }
+        if self.thermal_recovering && !over && self.temp_x10 <= self.cfg.thermal_limit_x10 - self.cfg.thermal_hysteresis_x10 {
+            if due {
+                self.cap_permille = (self.cap_permille + BRIGHTNESS_STEP as u16).min(1000);
+                self.last_thermal_step = Some(now_ms);
+                let level = if self.cap_permille >= 1000 {
+                    self.thermal_recovering = false;
+                    self.last_thermal_step = None;
+                    ThermalLevel::Clear
+                } else if self.cap_permille <= 300 {
+                    ThermalLevel::Critical
+                } else {
+                    ThermalLevel::Reduced
+                };
+                ev.push(Event::Thermal { temp_c_x10: self.temp_x10, level, cap_permille: self.cap_permille });
+            }
+            return ev;
+        }
+        if self.thermal_recovering && over {
+            self.thermal_recovering = false;
+        }
         if over && due && self.cap_permille > MIN_CAP {
             self.cap_permille = (self.cap_permille as i32 - BRIGHTNESS_STEP).max(MIN_CAP as i32) as u16;
             self.last_thermal_step = Some(now_ms);
@@ -717,6 +781,46 @@ mod tests {
             assert_eq!(m.ring_input(5, k).len(), 1);
         }
         assert_eq!(m.dimming(), 0);
+    }
+
+    #[test]
+    fn thermal_shutdown_and_stepwise_recovery() {
+        let mut m = model();
+        m.handle(0, Request::SimSetTemp(540));
+        let ev = m.tick(1000);
+        assert!(matches!(ev.as_slice(), [Event::Thermal { level: ThermalLevel::Reduced, cap_permille: 900, .. }]));
+        m.handle(0, Request::SimSetTemp(551));
+        let ev = m.tick(1100);
+        assert!(matches!(ev.as_slice(), [Event::Thermal { level: ThermalLevel::Shutdown, cap_permille: 200, .. }]));
+        assert!(!m.panel_on() && m.thermal_shutdown());
+        assert!(m.tick(1200).is_empty(), "reported once");
+        // cannot be switched on; sleep/wake ignored; a host release does not wake it
+        assert_eq!(m.handle(1300, Request::SetPanelPower(true)).0, Status::Thermal);
+        m.ring_input(1300, RingKind::LongPress);
+        assert!(!m.panel_on());
+        claim(&mut m, 1400);
+        m.handle(1400, Request::HostClaim { lease_ms: 0 });
+        assert!(!m.panel_on());
+        // 41 C is not cool enough; 40 C is
+        m.handle(0, Request::SimSetTemp(410));
+        assert!(m.tick(2000).is_empty() && m.thermal_shutdown());
+        m.handle(0, Request::SimSetTemp(400));
+        assert!(matches!(m.tick(2100).as_slice(), [Event::Thermal { level: ThermalLevel::Critical, cap_permille: 200, .. }]));
+        assert!(m.panel_on());
+        // back up in steps, Clear only at the top
+        let mut t = 2100;
+        let mut levels = vec![];
+        while m.cap_permille() < 1000 && t < 20_000 {
+            t += 100;
+            for e in m.tick(t) {
+                if let Event::Thermal { level, .. } = e {
+                    levels.push(level);
+                }
+            }
+        }
+        assert_eq!(levels.len(), 8);
+        assert_eq!(*levels.last().unwrap(), ThermalLevel::Clear);
+        assert!(levels[..7].iter().all(|l| *l != ThermalLevel::Clear));
     }
 
     #[test]

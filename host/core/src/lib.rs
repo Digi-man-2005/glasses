@@ -1,4 +1,5 @@
 //! glassesd: host daemon for the dual-mode binocular glasses.
+pub mod thermal;
 pub mod api;
 pub mod calibration;
 pub mod config;

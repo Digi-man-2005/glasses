@@ -269,6 +269,7 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
             let note = d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
             Ok(json!({"notice": note}))
         }
+        "get_thermal" => Ok(d.thermal_report()),
         "get_ring" => Ok(ring_json(&d.get_ring().await?)),
         "ring_pairing" => Ok(ring_json(&d.ring_pairing(p::<RingPairingP>(params)?.open).await?)),
         "forget_ring" => Ok(ring_json(&d.forget_ring().await?)),

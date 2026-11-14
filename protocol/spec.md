@@ -150,6 +150,8 @@ No 3DoF anchor without a host.
 Button→ring-kind mapping in firmware: click = tap, double = double tap, long = long press.
 Classification thresholds (compile-time): double window 300 ms, long press 600 ms.
 
+Thermal levels: 0 clear, 1 reduced, 2 critical, 3 **shutdown** (panel off above limit + 10 C, back below limit - 5 C at minimum brightness, then stepped up, never straight to full; the panel cannot be switched on meanwhile: `SET_PANEL_POWER(on)` answers THERMAL).
+
 Thermal policy: above `thermal_limit_c` (configurable, default 45 °C) brightness cap is
 reduced in 10 % steps every 5 s, `THERMAL_WARNING` sent on every level change; cap
 lifted with 3 °C hysteresis.

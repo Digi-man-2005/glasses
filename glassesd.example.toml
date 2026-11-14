@@ -13,6 +13,13 @@ start_mode = "work"              # "off" | "work"
 # allow_display_ids = []         # extra display ids it may change; the built-in display never is
 # guard_path = "/path/to/glassesd-guard"   # restore guard; default: next to glassesd
 
+[thermal]
+# enabled = true                 # false: report only, never cap anything
+# reduced_refresh_cap_hz = 90    # GAME refresh ceiling while the firmware has reduced brightness
+# critical_refresh_cap_hz = 60   # ... at critical / while the display is off
+# poll_s = 5
+# limit_c = 45.0                 # must match the firmware limit
+
 [modes.game]
 dimming = 800
 refresh_hz = 90

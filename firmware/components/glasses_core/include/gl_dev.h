@@ -17,7 +17,10 @@ enum { GL_RING_TAP = 0, GL_RING_DOUBLE = 1, GL_RING_LONG = 2, GL_RING_NEXT = 3, 
 enum { GL_BTN_PRESS = 0, GL_BTN_RELEASE = 1, GL_BTN_CLICK = 2, GL_BTN_DOUBLE = 3, GL_BTN_LONG = 4 };
 enum { GL_ST_OK = 0, GL_ST_UNKNOWN_MSG = 1, GL_ST_BAD_LENGTH = 2, GL_ST_BAD_ARG = 3, GL_ST_UNSUPPORTED = 4, GL_ST_BUSY = 5, GL_ST_HW = 6, GL_ST_THERMAL = 7, GL_ST_FLASH = 8 };
 enum { GL_ACT_NONE = 0, GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN, GL_ACT_SLEEP_WAKE };
-enum { GL_TH_CLEAR = 0, GL_TH_REDUCED = 1, GL_TH_CRITICAL = 2 };
+enum { GL_TH_CLEAR = 0, GL_TH_REDUCED = 1, GL_TH_CRITICAL = 2, GL_TH_SHUTDOWN = 3 };
+/* Above limit + 10 C the panel powers off; it returns below limit - 5 C, at minimum brightness, then steps back up. */
+#define GL_THERMAL_SHUTDOWN_DELTA_X10 100
+#define GL_THERMAL_RESUME_DELTA_X10 50
 
 enum {
     GL_MSG_GET_INFO = 1, GL_MSG_PING, GL_MSG_SET_MODE, GL_MSG_SET_BRIGHTNESS, GL_MSG_SET_DIMMING, GL_MSG_SET_PANEL_POWER,
@@ -89,6 +92,7 @@ struct gl_dev {
     bool thermal_stepped;
     int16_t thermal_limit_x10, thermal_hysteresis_x10;
     uint32_t thermal_step_ms;
+    bool thermal_shutdown, thermal_recovering;
 
     gl_calib_t ram_calib, flash_calib;
     /* settings are written lazily: GL_SETTINGS_COALESCE_MS after the last change (flash wear) */

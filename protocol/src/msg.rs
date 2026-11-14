@@ -35,7 +35,7 @@ pub mod ring_reason {
     pub const TABLE_FULL: u8 = 6;
 }
 u8_enum!(ButtonAction { Press = 0, Release = 1, Click = 2, Double = 3, Long = 4 });
-u8_enum!(ThermalLevel { Clear = 0, Reduced = 1, Critical = 2 });
+u8_enum!(ThermalLevel { Clear = 0, Reduced = 1, Critical = 2, Shutdown = 3 });
 
 impl ButtonAction {
     /// Firmware maps button gestures onto ring events (spec §6).
