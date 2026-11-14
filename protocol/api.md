@@ -1,6 +1,7 @@
 # glassesd local API (JSON-RPC 2.0 over WebSocket)
 
-`ws://127.0.0.1:<port>/?token=<token>` (default port 47810; or `Authorization: Bearer <token>`).
+`ws://127.0.0.1:<port>/` with the header `Authorization: Bearer <token>` (default port 47810). **The token is never accepted in the URL**
+(a request that puts it there is refused with 400, even if the header is right).
 Loopback only. The token is in `<config dir>/token` (mode 0600). Connections that send an `Origin`
 header (browsers) are refused. Messages are capped at 4 MiB. Requests are `{"jsonrpc":"2.0","id":n,
 "method":..., "params":{...}}`; unknown params are errors. Errors: -32601 unknown method, -32602 bad

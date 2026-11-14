@@ -19,6 +19,7 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_string();
         if t.len() >= 32 {
+            tighten_permissions(path); // a token file that someone made world-readable is fixed, not trusted
             return Ok(t);
         }
     }
@@ -31,6 +32,20 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     write_private(path, &token)?;
     Ok(token)
 }
+
+#[cfg(unix)]
+fn tighten_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::metadata(path) {
+        if m.permissions().mode() & 0o077 != 0 {
+            warn!(path = %path.display(), "the API token file was readable by others: set to owner-only (0600)");
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_permissions(_path: &Path) {}
 
 #[cfg(unix)]
 fn write_private(path: &Path, s: &str) -> std::io::Result<()> {
@@ -64,9 +79,13 @@ fn authorised(req: &Request, token: &str) -> Result<(), ErrorResponse> {
     if req.headers().contains_key("origin") {
         return Err(deny(StatusCode::FORBIDDEN, "browser origins are not allowed"));
     }
-    let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_string);
-    let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=").map(str::to_string)));
-    match bearer.or(query) {
+    // The token is never accepted in the URL (URLs end up in logs, history and referrers): a request that tries is
+    // refused outright, even if the token is also given correctly in the header.
+    if req.uri().query().map_or(false, |q| q.split('&').any(|kv| kv.split('=').next().map_or(false, |k| k.eq_ignore_ascii_case("token") || k.eq_ignore_ascii_case("access_token")))) {
+        return Err(deny(StatusCode::BAD_REQUEST, "the token must be sent in the Authorization header, never in the URL"));
+    }
+    let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    match bearer {
         Some(t) if ct_eq(t.as_bytes(), token.as_bytes()) => Ok(()),
         _ => Err(deny(StatusCode::UNAUTHORIZED, "missing or invalid token")),
     }
@@ -168,7 +187,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_world_readable_token_file_is_tightened_not_trusted() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("glasses-tokperm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("token");
+            std::fs::write(&p, "a".repeat(64)).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(load_or_create_token(&p).unwrap(), "a".repeat(64));
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn constant_time_compare() {
+        assert!(!ct_eq(b"abcd", b"abce") && !ct_eq(b"abcd", b"bbcd"), "a difference anywhere is a mismatch");
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));

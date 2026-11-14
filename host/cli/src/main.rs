@@ -110,10 +110,13 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["calibrate"] => ("start_calibration".into(), json!({})),
         ["card", rest @ ..] if !rest.is_empty() => {
             let mut ttl = None;
+            let mut id: Option<String> = None;
             let mut pos = vec![];
             let mut it = rest.iter();
             while let Some(x) = it.next() {
-                if *x == "--ttl" {
+                if *x == "--id" {
+                    id = Some(it.next().ok_or("--id needs a value")?.to_string());
+                } else if *x == "--ttl" {
                     ttl = Some(it.next().ok_or("--ttl needs a value")?.parse::<u64>().map_err(|_| "bad --ttl")?);
                 } else {
                     pos.push(*x);
@@ -122,6 +125,9 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
             let mut p = json!({"title": pos[0], "body": pos.get(1).copied().unwrap_or("")});
             if let Some(t) = ttl {
                 p["ttl_ms"] = json!(t);
+            }
+            if let Some(i) = id {
+                p["id"] = json!(i); // same id = update in place
             }
             ("show_card".into(), p)
         }
@@ -162,7 +168,8 @@ async fn main() {
         }
     };
     let port = std::env::var("GLASSES_PORT").unwrap_or_else(|_| "47810".into());
-    let req = format!("ws://127.0.0.1:{port}/?token={token}").into_client_request().unwrap();
+    let mut req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
     let (mut ws, _) = match tokio_tungstenite::connect_async(req).await {
         Ok(x) => x,
         Err(e) => {
