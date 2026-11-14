@@ -1,6 +1,6 @@
 # M5 design: STANDALONE console mode, the ring, flash store
 
-Status: **proposal, waiting for approval before any code.** Everything below is software that can
+Status: **approved and implemented (software part); hardware steps in `docs/bringup.md`.** Deviations from this proposal are listed in the PR description. Everything below is software that can
 be built and tested without the ESP32-S3 board; hardware-dependent parts are marked.
 
 Decisions already made (from you): ring is our own design; gesture recognition happens ON the

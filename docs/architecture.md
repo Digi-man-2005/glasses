@@ -86,3 +86,15 @@ Compositor interface (`CompositorCmd`): Renderer path, Offsets, Overlay snapshot
 - BNO086 game rotation vector has no yaw reference: drift correction can only hide drift, not remove it.
 - HDCP is handled by dock and bridge hardware; some console content will blank without HDCP-capable hardware. Documented, not solved in software.
 - Dimming/brightness/refresh behaviour on the real panel and bridge is unknown until the datasheets are wired in.
+
+## STANDALONE console mode and the ring (M5)
+
+* The glasses control firmware (`firmware/`) works without a host: remembered dimming (A/B flash store, power-loss
+  safe), auto video format, ring/button input acted on locally, usable within 3 s of power. When a host claims
+  ownership over USB the firmware forwards events instead; on host loss it takes over within 1 s, and every
+  event is handled exactly once. See `protocol/spec.md` §5 and `docs/m5-design.md`.
+* The ring (`protocol/ring.md`) is our own BLE device: gestures are recognised on the ring and the glasses (BLE
+  central) receive numbered events; bonding uses LE Secure Connections with a 60 s pairing window. Any BLE HID
+  remote also works through a learned usage table. Portable C for both ends lives in `common/ring_core/`; the stand-in
+  ring firmware is `firmware/ring/`.
+* First contact with real hardware: `docs/bringup.md`.

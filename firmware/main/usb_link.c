@@ -64,12 +64,14 @@ static const char *str_desc[] = {
 
 /* Unplug or suspend: the host is gone; the firmware takes over immediately (spec §5). */
 void tud_umount_cb(void) {
+    ESP_LOGW(TAG, "usb unmounted: STANDALONE takes over now");
     gl_lock();
     gl_dev_host_lost(&g_dev, app_now_ms());
     gl_unlock();
 }
 void tud_suspend_cb(bool remote_wakeup_en) {
     (void)remote_wakeup_en;
+    ESP_LOGW(TAG, "usb suspended: STANDALONE takes over now");
     gl_lock();
     gl_dev_host_lost(&g_dev, app_now_ms());
     gl_unlock();

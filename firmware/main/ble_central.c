@@ -316,10 +316,14 @@ static int gap_cb(struct ble_gap_event *ev, void *arg) {
             gl_lock();
             if (C.subs[i].kind == 0) {
                 rc_event_t e;
-                if (rc_event_decode(buf, n, &e)) gl_dev_ring_event(&g_dev, now, &e);
+                if (rc_event_decode(buf, n, &e)) {
+                    ESP_LOGI(TAG, "ring event kind=%u seq=%u%s", e.kind, e.seq, g_dev.host_owned ? " (hosted: forwarded)" : " (standalone: acts)");
+                    gl_dev_ring_event(&g_dev, now, &e);
+                }
             } else if (C.subs[i].kind == 1) {
                 if (n >= 1) gl_dev_ring_battery(&g_dev, buf[0]);
             } else {
+                ESP_LOGI(TAG, "hid report len=%u", (unsigned)n);
                 gl_dev_hid_report(&g_dev, now, buf, n);
             }
             gl_unlock();
