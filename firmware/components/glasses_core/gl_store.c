@@ -121,7 +121,8 @@ size_t gl_settings_encode(const gl_settings_t *s, uint8_t *out) {
         out[i++] = s->bond_addr_type;
         memcpy(out + i, s->bond_addr, 6);
         i += 6;
-        size_t nl = strnlen(s->bond_name, 16);
+        size_t nl = 0;
+        while (nl < 16 && s->bond_name[nl]) nl++; /* bounded length (strnlen is POSIX, not C11) */
         out[i++] = (uint8_t)nl;
         memcpy(out + i, s->bond_name, nl);
         i += nl;
