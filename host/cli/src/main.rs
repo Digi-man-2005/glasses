@@ -2,6 +2,9 @@
 //!
 //!   glassesctl status | mode <off|work|game> | dim <0-100> | brightness <0-100>
 //!   glassesctl video <auto|2d|sbs> [--force] | card <title> [body] [--ttl ms] | notify <text>
+//!   glassesctl pattern <crosshair|vertical|colorbars|text|checker|black|pacing|off>
+//!   glassesctl offset <left|right> <x> <y> [--no-save]    (pixels; saved to device+host unless --no-save)
+//!   glassesctl offset all <lx> <ly> <rx> <ry> [--no-save]
 //!   glassesctl clear | recentre | anchor <on|off> | calibrate | raw <method> [json]
 //!   glassesctl watch            (print events)
 //! Env: GLASSES_PORT (47810), GLASSES_TOKEN_FILE (per-user config dir `token`).
@@ -32,10 +35,33 @@ fn pct(s: &str) -> Result<u16, String> {
     Ok((v * 10.0).round() as u16)
 }
 
+/// A command that needs the current offsets first (changes one eye, keeps the other).
+struct OffsetCmd {
+    eye: Option<&'static str>,
+    vals: Vec<i16>,
+    save: bool,
+}
+
+fn parse_offset(args: &[String]) -> Result<Option<OffsetCmd>, String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    if a.first() != Some(&"offset") {
+        return Ok(None);
+    }
+    let save = !a.contains(&"--no-save");
+    let rest: Vec<&str> = a[1..].iter().copied().filter(|x| *x != "--no-save").collect();
+    let num = |s: &str| s.parse::<i16>().map_err(|_| format!("not an integer pixel value: {s}"));
+    match rest.as_slice() {
+        [e @ ("left" | "right"), x, y] => Ok(Some(OffsetCmd { eye: Some(if *e == "left" { "left" } else { "right" }), vals: vec![num(x)?, num(y)?], save })),
+        ["all", lx, ly, rx, ry] => Ok(Some(OffsetCmd { eye: None, vals: vec![num(lx)?, num(ly)?, num(rx)?, num(ry)?], save })),
+        _ => Err("usage: glassesctl offset <left|right> <x> <y> [--no-save]  |  offset all <lx> <ly> <rx> <ry> [--no-save]".into()),
+    }
+}
+
 fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(Some(match a.as_slice() {
         ["status"] => ("get_status".into(), json!({})),
+        ["pattern", name] => ("set_pattern".into(), json!({"name": name})),
         ["mode", m @ ("off" | "work" | "game")] => ("set_mode".into(), json!({"mode": m})),
         ["dim", v] => ("set_dimming".into(), json!({"permille": pct(v)?})),
         ["brightness", v] => ("set_brightness".into(), json!({"permille": pct(v)?})),
@@ -73,7 +99,15 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let call = match build(&args) {
+    let offset = match parse_offset(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let call = if offset.is_some() { Ok(Some(("get_status".to_string(), json!({})))) } else { build(&args) };
+    let call = match call {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
@@ -97,6 +131,48 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(off) = offset {
+        // read current offsets, change what was asked, write them back
+        ws.send(Message::Text(json!({"jsonrpc": "2.0", "id": 1, "method": "get_status"}).to_string())).await.unwrap();
+        let mut cur = json!({"left_x":0,"left_y":0,"right_x":0,"right_y":0});
+        while let Some(Ok(m)) = ws.next().await {
+            let Message::Text(t) = m else { continue };
+            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+            if v["id"] == 1 {
+                cur = v["result"]["calibration"]["offsets"].clone();
+                break;
+            }
+        }
+        match off.eye {
+            Some("left") => {
+                cur["left_x"] = json!(off.vals[0]);
+                cur["left_y"] = json!(off.vals[1]);
+            }
+            Some(_) => {
+                cur["right_x"] = json!(off.vals[0]);
+                cur["right_y"] = json!(off.vals[1]);
+            }
+            None => {
+                cur = json!({"left_x": off.vals[0], "left_y": off.vals[1], "right_x": off.vals[2], "right_y": off.vals[3]});
+            }
+        }
+        cur["save"] = json!(off.save);
+        ws.send(Message::Text(json!({"jsonrpc": "2.0", "id": 2, "method": "set_eye_offsets", "params": cur}).to_string())).await.unwrap();
+        while let Some(Ok(m)) = ws.next().await {
+            let Message::Text(t) = m else { continue };
+            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+            if v["id"] == 2 {
+                if let Some(e) = v.get("error") {
+                    eprintln!("error {}: {}", e["code"], e["message"].as_str().unwrap_or(""));
+                    std::process::exit(1);
+                }
+                println!("{}", serde_json::to_string_pretty(&v["result"]).unwrap());
+                return;
+            }
+        }
+        eprintln!("connection closed before a reply");
+        std::process::exit(1);
+    }
     let Some((method, params)) = call else {
         while let Some(Ok(m)) = ws.next().await {
             if let Message::Text(t) = m {
