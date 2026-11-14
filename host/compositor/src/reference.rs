@@ -64,6 +64,107 @@ pub fn compose(layout: Layout, eye: EyeSize, left: &Image, right: &Image, offset
     out
 }
 
+// ───────────── WORK mode references ─────────────
+
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    if ax < 1e-6 {
+        return 1.0;
+    }
+    let px = std::f32::consts::PI * ax;
+    3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+}
+
+/// One axis of the separable Lanczos-3 resample (same maths as `resample.wgsl`).
+fn resample_axis(line: &dyn Fn(i32) -> [f32; 3], n_in: i32, n_out: i32, o: i32) -> [f32; 3] {
+    let scale = n_in as f32 / n_out as f32;
+    let ks = scale.max(1.0);
+    let centre = (o as f32 + 0.5) * scale - 0.5;
+    let radius = (3.0 * ks).min(48.0);
+    let (first, last) = ((centre - radius).ceil() as i32, (centre + radius).floor() as i32);
+    let (mut acc, mut wsum) = ([0.0f32; 3], 0.0f32);
+    for i in first..=last {
+        let w = lanczos3((i as f32 - centre) / ks);
+        let p = line(i.clamp(0, n_in - 1));
+        for k in 0..3 {
+            acc[k] += p[k] * w;
+        }
+        wsum += w;
+    }
+    [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum]
+}
+
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Lanczos-3 resample `crop` of `src` to `dw` x `dh` (horizontal pass, round to 8 bit, vertical pass).
+pub fn lanczos_resample(src: &Image, crop: Rect, dw: u32, dh: u32) -> Image {
+    let (cw, ch) = (crop.w as i32, crop.h as i32);
+    let px = |x: i32, y: i32| {
+        let p = src.get((crop.x + x) as u32, (crop.y + y) as u32);
+        [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
+    };
+    let mut tmp = Image::black(dw, ch as u32);
+    for y in 0..ch {
+        for x in 0..dw as i32 {
+            let v = resample_axis(&|i| px(i, y), cw, dw as i32, x);
+            tmp.set(x, y, [to_u8(v[0]), to_u8(v[1]), to_u8(v[2])]);
+        }
+    }
+    let mut out = Image::black(dw, dh);
+    for y in 0..dh as i32 {
+        for x in 0..dw as i32 {
+            let v = resample_axis(
+                &|i| {
+                    let p = tmp.get(x as u32, i as u32);
+                    [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
+                },
+                ch,
+                dh as i32,
+                y,
+            );
+            out.set(x, y, [to_u8(v[0]), to_u8(v[1]), to_u8(v[2])]);
+        }
+    }
+    out
+}
+
+/// Source-over of a premultiplied overlay layer shifted by `shift`, scaled by `dim`.
+pub fn composite_overlay(base: &mut Image, layer: &crate::layer::Layer, shift: (i32, i32), dim: f32) {
+    for y in 0..base.h as i32 {
+        for x in 0..base.w as i32 {
+            let (lx, ly) = (x - shift.0, y - shift.1);
+            if lx < 0 || ly < 0 || lx >= layer.w as i32 || ly >= layer.h as i32 {
+                continue;
+            }
+            let s = layer.get(lx as u32, ly as u32);
+            let d = base.get(x as u32, y as u32);
+            let a = s[3] as f32 / 255.0;
+            let mut o = [0u8; 3];
+            for k in 0..3 {
+                o[k] = to_u8(s[k] as f32 / 255.0 * dim + d[k] as f32 / 255.0 * (1.0 - a));
+            }
+            base.set(x, y, o);
+        }
+    }
+}
+
+/// Exact crop copy (the 1:1 mapping).
+pub fn blit_exact(src: &Image, crop: Rect) -> Image {
+    let mut out = Image::black(crop.w, crop.h);
+    for y in 0..crop.h {
+        for x in 0..crop.w {
+            let p = src.get(crop.x as u32 + x, crop.y as u32 + y);
+            out.set(x as i32, y as i32, p);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +268,51 @@ mod tests {
         let o = EyeOffsets { left_x: 9, left_y: 9, right_x: -9, right_y: -9 };
         let out = compose(Layout::TwoD, E, &l, &r, &o, true, &Optics::default());
         assert!(out == l);
+    }
+
+    #[test]
+    fn lanczos_identity_when_sizes_match_and_flat_colour_stays_flat() {
+        let src = text_chart(64, 48);
+        let same = lanczos_resample(&src, Rect { x: 0, y: 0, w: 64, h: 48 }, 64, 48);
+        assert!(same == src, "equal size must be an exact copy (kernel is 1 at 0 and 0 at integers)");
+        let mut flat = Image::black(40, 40);
+        flat.fill_rect(Rect { x: 0, y: 0, w: 40, h: 40 }, [200, 100, 50]);
+        let small = lanczos_resample(&flat, Rect { x: 0, y: 0, w: 40, h: 40 }, 13, 17);
+        assert!(small.rgba.chunks_exact(4).all(|p| p[..3] == [200, 100, 50]), "weights are normalised");
+    }
+
+    #[test]
+    fn lanczos_downscale_low_passes_a_pixel_checker_to_grey() {
+        let mut c = Image::black(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                if (x + y) % 2 == 0 {
+                    c.set(x, y, [255, 255, 255]);
+                }
+            }
+        }
+        let half = lanczos_resample(&c, Rect { x: 0, y: 0, w: 64, h: 64 }, 32, 32);
+        for y in 8..24 {
+            for x in 8..24 {
+                let v = half.get(x, y)[0] as i32;
+                assert!((v - 127).abs() < 24, "({x},{y}) = {v}: aliasing instead of averaging");
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_composite_matches_the_premultiplied_over_operator() {
+        let mut base = Image::black(4, 4);
+        base.fill_rect(Rect { x: 0, y: 0, w: 4, h: 4 }, [100, 100, 100]);
+        let mut l = crate::layer::Layer::transparent(4, 4);
+        l.over(1, 1, [255, 255, 255], 128); // premultiplied 128
+        composite_overlay(&mut base, &l, (0, 0), 1.0);
+        assert_eq!(base.get(1, 1), [178, 178, 178]); // 128 + 100*(1-0.502)
+        assert_eq!(base.get(0, 0), [100, 100, 100]);
+        // shift moves it, dim darkens it
+        let mut b2 = Image::black(4, 4);
+        composite_overlay(&mut b2, &l, (1, 0), 0.5);
+        assert_eq!(b2.get(2, 1)[0], 64);
+        assert_eq!(b2.get(1, 1)[0], 0);
     }
 }

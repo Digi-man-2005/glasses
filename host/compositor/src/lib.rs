@@ -16,3 +16,4 @@ pub mod layer;
 pub mod imgdecode;
 pub mod markdown;
 pub mod overlay_render;
+pub mod gpu_work;

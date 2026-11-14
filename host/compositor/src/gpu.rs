@@ -156,7 +156,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FRAME_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("eye uniforms"), size: std::mem::size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -173,6 +173,23 @@ impl Renderer {
         let (fw, fh) = frame_size(layout, eye_size);
         let frame = frame_texture(&device, fw, fh);
         Renderer { device, queue, eye_size, pipeline, bgl, sampler, eyes, optics, frame, frame_layout: layout }
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn eye_size(&self) -> EyeSize {
+        self.eye_size
+    }
+
+    /// The eye's image texture (WORK content is rendered into it; patterns are uploaded to it).
+    pub fn eye_texture(&self, eye: Eye) -> &wgpu::Texture {
+        &self.eyes[eye as usize].tex
     }
 
     pub fn optics(&self) -> &Optics {
