@@ -38,7 +38,7 @@ Switch with `glassesctl pattern <name|off>`, with the keyboard in the window, or
 | `pacing` | 7 | frame counter and a bar moving 8 px per frame; judder or tearing means missed vsync |
 
 Patterns need the compositor in the video path (WORK mode). Keys: `P`/`Tab`/arrows cycle,
-`0`/`Esc` off, `C` calibrate, `O` optics on/off, `Q` quit.
+`0`/`Esc` off, `C` calibrate, `O` optics on/off, `Q` quit. WORK mode keys and flags are in `docs/work-mode.md`.
 
 Note on text: the pattern text is rasterised without hinting (`fontdue`), so the anti-aliased line shows
 the soft case; the 1-bit line shows what the panel can do at its best. Real WORK-mode text sharpness

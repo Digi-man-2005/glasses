@@ -68,6 +68,31 @@ jobs:
         shell: bash
         run: git diff --exit-code protocol/vectors.json
 
+  python-sdk:
+    name: python SDK (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: sdk/python/pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the simulator and the daemon (no USB/HID on Linux CI)
+        run: cargo build -p glassesd -p glasses-sim --no-default-features
+      - name: Install the SDK
+        run: pip install -e "sdk/python[dev]"
+      - name: Test against a real glassesd + simulator
+        env:
+          GLASSES_REQUIRE_BINARIES: "1"
+        run: pytest sdk/python -v
+
   firmware-core:
     name: firmware core C tests (${{ matrix.os }})
     needs: changes

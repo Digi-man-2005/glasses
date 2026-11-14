@@ -17,7 +17,16 @@ params, -32001 no glasses connected, -32000 other.
 | `set_video_format` | `format`: auto/two_d/sbs, `force`? | refused if it contradicts the detected source unless `force` |
 | `set_pattern` | `name`: crosshair, vertical, colorbars, text, checker, black, pacing, off | needs the compositor in the video path |
 | `set_eye_offsets` | `left_x,left_y,right_x,right_y`, `save`? (default true) | applied live; saved to device and host with `save` |
-| `show_card`, `update_card`, `dismiss_card`, `notify`, `clear_overlay`, `set_work_layout` | see source `rpc.rs` | overlay (rendered from M3) |
+| `show_card` | `title`, `body`?, `image_b64`? (PNG/JPEG), `ttl_ms`?, `id`?, `style`? (`card` \| `strip`) | markdown body; an existing `id` is replaced in place; returns `{id}` |
+| `update_card` | `id`, `title`?, `body`?, `image_b64`?, `ttl_ms`? | |
+| `dismiss_card`, `notify` (`text`, `ttl_ms`?), `clear_overlay` | | |
+| `set_work_layout` | one of `preset` (`single`\|`two`\|`three`), `count`, `monitors` (full list); `overlay_disparity_px`? | validated to the central 35 degrees; keeps sources on a preset change; saved |
+| `next_layout`, `previous_layout` | - | cycle the presets |
+| `set_source` | `monitor`, `source` (`none` \| `display:N` \| `window:TEXT`) | nothing is captured for `none` |
+| `set_scale_mode` | `mode` (`fit` \| `one_to_one`), `monitor`? | all monitors if omitted |
+| `pan_monitor` | `monitor`, `dx`, `dy` | moves a 1:1 crop (clamped by the compositor) |
+| `set_focus` | `monitor` | |
+| `report_capture` | the compositor's capture report | shown as `get_status.capture` (with `age_ms`) |
 | `recentre`, `set_anchor` | - / `enabled` | GAME 3DoF anchor (M4) |
 | `inject_input` | `kind`: tap, double_tap, long_press, swipe_next, swipe_prev | for external ring stacks |
 | `start_calibration`, `calibration_nudge` (`eye`,`dx`,`dy`), `calibration_control` (`action`: switch_eye/toggle_axis), `finish_calibration` (`save`) | | calibration session |
@@ -27,6 +36,8 @@ params, -32001 no glasses connected, -32000 other.
 ## Notifications (no `id`)
 
 `mode_changed`, `ring_event`, `video_format_changed`, `video_mismatch`, `video_mismatch_cleared`,
-`device_connected`, `device_disconnected`, `thermal_warning`, `card_dismissed`, `assistant_summoned`,
+`layout_changed`, `device_connected`, `device_disconnected`, `thermal_warning`, `card_dismissed`, `assistant_summoned`,
 `fault`, and `compositor` (params = one compositor command: `renderer`, `offsets`, `overlay`, `layout`,
-`recentre`, `focus_monitor`, `calibration`, `output_sbs`, `pattern`).
+`recentre`, `focus_monitor`, `calibration`, `output_sbs`, `pattern`, `fov`).
+
+`get_compositor_state` also returns `layout`, `focus`, `fov_h_deg`, `fov_source` and the overlay.
