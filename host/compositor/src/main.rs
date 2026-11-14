@@ -7,6 +7,7 @@ use glasses_compositor::optics::Optics;
 use glasses_compositor::patterns::{self, Image, Params};
 use glasses_proto::EyeOffsets;
 use glassesd::pattern::Pattern;
+use glassesd::worklayout::{Preset, SourceSpec};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,10 +28,21 @@ glasses-compositor [OPTIONS]
   --screenshot <out.png>  headless: render one frame (with --pattern, --offsets, --optics, --calibration) and exit
   --offsets lx,ly,rx,ry   offsets for --screenshot
   --calibration           --screenshot of the calibration view
-  --sbs-size              (with --screenshot) 2D layout instead of side-by-side: use --twod
+  --twod                  (with --screenshot) 2D layout instead of side-by-side
+  --fake-capture          synthetic displays/windows instead of real capture (no permission needed)
+  --source <spec>         without a daemon: monitor 0 shows none | display:N | window:TEXT
+  --preset <name>         without a daemon: single | two | three      --one-to-one   1:1 pixel mapping
+  --no-burn-in            disable the overlay orbit shift and idle dimming
+  --fov-h <deg> | --fov-diag <deg> | --fov-preset <production|seeya_prototype>   panel FOV (derived targets, not measured)
+  --work                  (with --screenshot) render the WORK scene from fake sources
+  --sources a,b,c         (with --work) per-monitor sources     --demo-cards   add sample cards, toast and ticker
+  --denied                (with --work) simulate a missing Screen Recording permission
+  --request-permission    ask macOS for Screen Recording permission (shows the system prompt), then exit
+  --open-permission-settings   open the Screen Recording settings page, then exit
   optics-gen-test <out.toml> [strength]   write a TEST warp mesh (not real lens data)
 
 keys:  1-7 pick pattern  P/Tab/arrows cycle  0/Esc off  C calibrate  O optics on/off  Q quit
+       WORK: L next layout  [ ] focus monitor  Z 1:1 / fit  arrows pan the 1:1 crop (shift = faster)
        calibration: arrows nudge (shift x10)  Tab other eye  V vertical check  Enter save  Esc cancel
 ";
 
@@ -60,7 +72,8 @@ fn main() {
         println!("wrote {out}");
         return;
     }
-    let mut o = Options { preview: false, display: None, list_displays: false, scale: 0.5, eye: None, optics: None, port: 47810, token_file: None, no_daemon: false, pattern: None, exit_after: None, target_hz: None };
+    let mut o = Options { preview: false, display: None, list_displays: false, scale: 0.5, eye: None, optics: None, port: 47810, token_file: None, no_daemon: false, pattern: None, exit_after: None, target_hz: None, fake_capture: false, source: None, preset: None, one_to_one: false, no_burn_in: false, fov_h_deg: None, request_permission: false, open_permission_settings: false };
+    let (mut work_shot, mut sources_arg, mut demo_cards, mut fov_diag, mut fov_preset, mut denied) = (false, None::<String>, false, None::<f32>, None::<glassesd::fov::FovPreset>, false);
     let (mut shot, mut offsets, mut calib, mut twod) = (None::<PathBuf>, EyeOffsets::ZERO, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -87,10 +100,76 @@ fn main() {
                 if v.len() == 4 { offsets = EyeOffsets { left_x: v[0], left_y: v[1], right_x: v[2], right_y: v[3] }; } else { eprintln!("--offsets needs lx,ly,rx,ry"); std::process::exit(2) }
             }
             "--calibration" => calib = true,
+            "--fake-capture" => o.fake_capture = true,
+            "--source" => {
+                let s = val("--source");
+                o.source = Some(SourceSpec::parse(&s).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) }));
+            }
+            "--preset" => {
+                let n = val("--preset");
+                o.preset = Some(Preset::parse(&n).unwrap_or_else(|| { eprintln!("unknown preset {n:?} (single, two, three)"); std::process::exit(2) }));
+            }
+            "--one-to-one" => o.one_to_one = true,
+            "--no-burn-in" => o.no_burn_in = true,
+            "--fov-h" => o.fov_h_deg = val("--fov-h").parse().ok(),
+            "--fov-diag" => fov_diag = val("--fov-diag").parse().ok(),
+            "--fov-preset" => {
+                let n = val("--fov-preset");
+                fov_preset = Some(match n.as_str() { "production" => glassesd::fov::FovPreset::Production, "seeya_prototype" => glassesd::fov::FovPreset::SeeyaPrototype, _ => { eprintln!("unknown FOV preset {n:?} (production, seeya_prototype)"); std::process::exit(2) } });
+            }
+            "--request-permission" => o.request_permission = true,
+            "--open-permission-settings" => o.open_permission_settings = true,
+            "--work" => work_shot = true,
+            "--sources" => sources_arg = Some(val("--sources")),
+            "--demo-cards" => demo_cards = true,
+            "--denied" => denied = true,
             "--twod" => twod = true,
             "-h" | "--help" => return print!("{HELP}"),
             other => { eprintln!("unknown option {other}\n\n{HELP}"); std::process::exit(2) }
         }
+    }
+    if o.request_permission {
+        match glasses_compositor::capture::request_permission() {
+            Ok(true) => println!("Screen Recording permission is granted."),
+            Ok(false) => println!("Screen Recording permission is NOT granted yet. If a system prompt appeared, allow it; otherwise enable the app in System Settings -> Privacy & Security -> Screen & System Audio Recording, then restart it."),
+            Err(e) => eprintln!("{e}"),
+        }
+        return;
+    }
+    if o.open_permission_settings {
+        if let Err(e) = glasses_compositor::capture::open_permission_settings() {
+            eprintln!("{e}");
+        }
+        return;
+    }
+    // panel FOV: explicit horizontal, else diagonal converted with the eye aspect, else a preset
+    {
+        let eye = o.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });
+        let cfg = glassesd::fov::DisplayCfg { preset: fov_preset, fov_h_deg: o.fov_h_deg, fov_diag_deg: fov_diag };
+        match cfg.resolve(eye.w, eye.h) {
+            Ok(f) => {
+                if o.fov_h_deg.is_some() || fov_diag.is_some() || fov_preset.is_some() {
+                    o.fov_h_deg = Some(f.h_deg);
+                    eprintln!("panel FOV: {:.1} deg horizontal ({})", f.h_deg, f.source);
+                }
+            }
+            Err(e) => { eprintln!("{e}"); std::process::exit(2) }
+        }
+    }
+    if let (Some(path), true) = (shot.as_ref(), work_shot) {
+        let eye = o.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });
+        let optics = match &o.optics { Some(p) => Optics::load(p).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) }), None => Optics::default() };
+        let sources: Vec<SourceSpec> = match &sources_arg {
+            Some(s) => s.split(',').map(|x| SourceSpec::parse(x).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })).collect(),
+            None => vec![SourceSpec::Display(0), SourceSpec::Window("Editor".into()), SourceSpec::Window("Terminal".into())],
+        };
+        let ctx = GpuContext::new_offscreen().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        eprintln!("GPU: {}", ctx.adapter_summary());
+        let so = glasses_compositor::shot::ShotOpts { eye, preset: o.preset.unwrap_or(Preset::Single), sources, one_to_one: o.one_to_one, demo_cards, fov_h_deg: o.fov_h_deg.unwrap_or(glassesd::fov::PRODUCTION_H_DEG), optics, focus: 0, t: 1.0, permission_denied: denied };
+        let img = glasses_compositor::shot::render_work(&ctx, &so).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        write_png(path, &img).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        println!("wrote {} ({}x{})", path.display(), img.w, img.h);
+        return;
     }
     if let Some(path) = shot {
         let eye = o.eye.unwrap_or(EyeSize { w: 1920, h: 1080 });

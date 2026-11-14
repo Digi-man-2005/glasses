@@ -10,9 +10,21 @@ pub const MAX_CARDS: usize = 8;
 pub const MAX_TOASTS: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    /// A titled card stacked at the side.
+    #[default]
+    Card,
+    /// A single-line strip along the lower edge (tickers); no title or border.
+    Strip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
+    #[serde(default)]
+    pub style: CardStyle,
     pub title: String,
     /// Short markdown.
     pub body: String,
@@ -95,10 +107,10 @@ impl OverlayState {
     }
 
     /// Show a card. A caller-supplied `id` replaces an existing card in place.
-    pub fn show_card(&mut self, id: Option<String>, title: String, body: String, image_b64: Option<String>, ttl_ms: Option<u64>, now_ms: u64) -> Result<String, OverlayError> {
+    pub fn show_card(&mut self, id: Option<String>, style: CardStyle, title: String, body: String, image_b64: Option<String>, ttl_ms: Option<u64>, now_ms: u64) -> Result<String, OverlayError> {
         check(&title, &body, &image_b64)?;
         let id = id.unwrap_or_else(|| self.fresh_id("c"));
-        let card = Card { id: id.clone(), title, body, image_b64, ttl_ms, expires_at: ttl_ms.map(|t| now_ms + t) };
+        let card = Card { id: id.clone(), style, title, body, image_b64, ttl_ms, expires_at: ttl_ms.map(|t| now_ms + t) };
         if let Some(i) = self.cards.iter().position(|c| c.id == id) {
             self.cards[i] = card;
         } else {
@@ -188,66 +200,7 @@ impl OverlayState {
     }
 }
 
-/// One virtual monitor in the work layout.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MonitorSpec {
-    /// Which captured desktop (0 = primary).
-    pub source: u32,
-    /// Horizontal centre, degrees (0 = straight ahead, + right).
-    pub yaw_deg: f32,
-    /// Angular width, degrees.
-    pub width_deg: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkLayout {
-    pub monitors: Vec<MonitorSpec>,
-    /// Small left/right disparity (pixels) for subtle depth of the overlay.
-    pub overlay_disparity_px: i16,
-}
-
-pub const MAX_MONITORS: usize = 3;
-pub const MAX_SPAN_DEG: f32 = 35.0;
-
-#[derive(Debug, thiserror::Error, PartialEq)]
-pub enum LayoutError {
-    #[error("1 to 3 monitors supported")]
-    Count,
-    #[error("layout spans {0:.1}° but must stay within the central {MAX_SPAN_DEG}°")]
-    Span(f32),
-    #[error("monitor widths must be between 5° and 35°")]
-    Width,
-    #[error("overlay disparity must be within ±8 px")]
-    Disparity,
-}
-
-impl WorkLayout {
-    pub fn default_for(n: usize) -> WorkLayout {
-        let n = n.clamp(1, MAX_MONITORS);
-        let width = MAX_SPAN_DEG / n as f32 - 1.0;
-        let pitch = MAX_SPAN_DEG / n as f32;
-        let monitors = (0..n).map(|i| MonitorSpec { source: i as u32, yaw_deg: (i as f32 - (n as f32 - 1.0) / 2.0) * pitch, width_deg: width }).collect();
-        WorkLayout { monitors, overlay_disparity_px: 2 }
-    }
-
-    pub fn validate(&self) -> Result<(), LayoutError> {
-        if self.monitors.is_empty() || self.monitors.len() > MAX_MONITORS {
-            return Err(LayoutError::Count);
-        }
-        if self.monitors.iter().any(|m| !(5.0..=MAX_SPAN_DEG).contains(&m.width_deg)) {
-            return Err(LayoutError::Width);
-        }
-        let lo = self.monitors.iter().map(|m| m.yaw_deg - m.width_deg / 2.0).fold(f32::MAX, f32::min);
-        let hi = self.monitors.iter().map(|m| m.yaw_deg + m.width_deg / 2.0).fold(f32::MIN, f32::max);
-        if hi - lo > MAX_SPAN_DEG + 0.01 {
-            return Err(LayoutError::Span(hi - lo));
-        }
-        if self.overlay_disparity_px.abs() > 8 {
-            return Err(LayoutError::Disparity);
-        }
-        Ok(())
-    }
-}
+pub use crate::worklayout::{LayoutError, MonitorSpec, WorkLayout, MAX_MONITORS, MAX_SPAN_DEG};
 
 #[cfg(test)]
 mod tests {
@@ -256,8 +209,8 @@ mod tests {
     #[test]
     fn card_lifecycle() {
         let mut o = OverlayState::default();
-        let a = o.show_card(None, "A".into(), "body".into(), None, None, 0).unwrap();
-        let b = o.show_card(None, "B".into(), "b".into(), None, Some(100), 0).unwrap();
+        let a = o.show_card(None, CardStyle::Card, "A".into(), "body".into(), None, None, 0).unwrap();
+        let b = o.show_card(None, CardStyle::Card, "B".into(), "b".into(), None, Some(100), 0).unwrap();
         assert_eq!(o.focused().unwrap().id, b);
         o.update_card(&a, CardPatch { body: Some("new".into()), ..Default::default() }, 0).unwrap();
         assert_eq!(o.cards()[0].body, "new");
@@ -271,23 +224,23 @@ mod tests {
     #[test]
     fn same_id_replaces_in_place_and_limits_enforced() {
         let mut o = OverlayState::default();
-        o.show_card(Some("x".into()), "1".into(), "".into(), None, None, 0).unwrap();
-        o.show_card(Some("x".into()), "2".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(Some("x".into()), CardStyle::Card, "1".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(Some("x".into()), CardStyle::Card, "2".into(), "".into(), None, None, 0).unwrap();
         assert_eq!(o.cards().len(), 1);
         assert_eq!(o.cards()[0].title, "2");
-        assert_eq!(o.show_card(None, "t".repeat(MAX_TITLE + 1), "".into(), None, None, 0), Err(OverlayError::Title));
-        assert_eq!(o.show_card(None, "".into(), "b".repeat(MAX_BODY + 1), None, None, 0), Err(OverlayError::Body));
+        assert_eq!(o.show_card(None, CardStyle::Card, "t".repeat(MAX_TITLE + 1), "".into(), None, None, 0), Err(OverlayError::Title));
+        assert_eq!(o.show_card(None, CardStyle::Card, "".into(), "b".repeat(MAX_BODY + 1), None, None, 0), Err(OverlayError::Body));
         for i in 0..MAX_CARDS - 1 {
-            o.show_card(None, format!("{i}"), "".into(), None, None, 0).unwrap();
+            o.show_card(None, CardStyle::Card, format!("{i}"), "".into(), None, None, 0).unwrap();
         }
-        assert_eq!(o.show_card(None, "z".into(), "".into(), None, None, 0), Err(OverlayError::Full));
+        assert_eq!(o.show_card(None, CardStyle::Card, "z".into(), "".into(), None, None, 0), Err(OverlayError::Full));
     }
 
     #[test]
     fn ttl_expiry_for_cards_and_toasts() {
         let mut o = OverlayState::default();
-        o.show_card(None, "t".into(), "".into(), None, Some(100), 1000).unwrap();
-        o.show_card(None, "keep".into(), "".into(), None, None, 1000).unwrap();
+        o.show_card(None, CardStyle::Card, "t".into(), "".into(), None, Some(100), 1000).unwrap();
+        o.show_card(None, CardStyle::Card, "keep".into(), "".into(), None, None, 1000).unwrap();
         o.notify("hi".into(), 50, 1000);
         assert!(!o.expire(1049));
         assert!(o.expire(1060));
@@ -311,35 +264,12 @@ mod tests {
     #[test]
     fn dismiss_focused_moves_focus_safely() {
         let mut o = OverlayState::default();
-        o.show_card(None, "a".into(), "".into(), None, None, 0).unwrap();
-        o.show_card(None, "b".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(None, CardStyle::Card, "a".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(None, CardStyle::Card, "b".into(), "".into(), None, None, 0).unwrap();
         assert!(o.dismiss_focused().is_some());
         assert_eq!(o.focused().unwrap().title, "a");
         assert!(o.dismiss_focused().is_some());
         assert!(o.dismiss_focused().is_none());
         assert!(!o.focus_next());
-    }
-
-    #[test]
-    fn default_layouts_are_valid_and_within_35_degrees() {
-        for n in 1..=3 {
-            let l = WorkLayout::default_for(n);
-            assert_eq!(l.monitors.len(), n);
-            l.validate().unwrap();
-        }
-    }
-
-    #[test]
-    fn layout_validation() {
-        let mut l = WorkLayout::default_for(3);
-        l.monitors[2].yaw_deg = 40.0;
-        assert!(matches!(l.validate(), Err(LayoutError::Span(_))));
-        assert_eq!(WorkLayout { monitors: vec![], overlay_disparity_px: 0 }.validate(), Err(LayoutError::Count));
-        let mut l = WorkLayout::default_for(1);
-        l.overlay_disparity_px = 20;
-        assert_eq!(l.validate(), Err(LayoutError::Disparity));
-        let mut l = WorkLayout::default_for(1);
-        l.monitors[0].width_deg = 2.0;
-        assert_eq!(l.validate(), Err(LayoutError::Width));
     }
 }

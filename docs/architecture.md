@@ -47,7 +47,10 @@ The ESP32-S3 is a control plane only; video never passes through it.
 10. **Compositor is its own process and an API client** (`/host/compositor`). It follows `glassesd` through the local API (a `get_compositor_state` snapshot on connect, then `compositor` notifications), so the daemon can stay headless (CI, hosts without a GPU) and the compositor can crash or restart without losing device ownership. It sends frame stats back, which show up in `get_status`. See `docs/compositor.md`.
 11. **Exactly one side applies per-eye offsets.** `caps.HW_EYE_OFFSETS` says the bridge does; otherwise the compositor shifts each eye in software (clipped to its half). Offsets are saved on the device and mirrored on the host, newer generation wins.
 12. **Optical correction is a hook, not data.** One mesh pass per eye (distortion mesh + per-channel scale) from a file; identity by default and bit-exact. The real lens numbers come from the optical designer.
-13. **Platform code behind traits**: `DisplayController`, `AudioController`, `Connector`, `InputSource`; the capture backends will follow the same pattern in M3.
+13. **Capture is behind a trait with the privacy rules in one place** (`host/compositor/src/capture`). Only sources assigned to a monitor are captured, never the glasses' display or the compositor's own windows, and frames live in memory only. A missing permission shows an on-screen notice instead of a black monitor. See `docs/work-mode.md`.
+14. **WORK content is resampled once per monitor, then copied to both eyes.** Lanczos-3 (or an exact 1:1 copy) writes each monitor at its final pixel size; both eyes blit it; the alpha overlay is composited per eye with disparity, burn-in shift and dimming; offsets and optics then apply as for any content.
+15. **Layouts are in degrees, pixels come from a configurable panel FOV** (derived targets, flagged as such, until measured values exist).
+16. **Platform code behind traits**: `DisplayController`, `AudioController`, `Connector`, `InputSource`; the capture backends will follow the same pattern in M3.
 
 ## 4. Data flow
 

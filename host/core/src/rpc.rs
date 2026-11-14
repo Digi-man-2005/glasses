@@ -4,7 +4,8 @@ use crate::calibration::Eye;
 use crate::daemon::{Daemon, FrameStatsReport, RpcError};
 use crate::pattern::Pattern;
 use crate::input::{InputEvent, Source};
-use crate::overlay::{CardPatch, MonitorSpec, WorkLayout};
+use crate::overlay::CardPatch;
+use crate::worklayout::{MonitorSpec, Preset, ScaleMode, SourceSpec, WorkLayout};
 use glasses_proto::{EyeOffsets, Mode, RingKind, VideoFormat};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -35,6 +36,8 @@ struct FormatP {
 #[serde(deny_unknown_fields)]
 struct ShowCardP {
     id: Option<String>,
+    #[serde(default)]
+    style: crate::overlay::CardStyle,
     title: String,
     #[serde(default)]
     body: String,
@@ -64,9 +67,38 @@ struct NotifyP {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutP {
+    /// "single" | "two" | "three" (keeps what each monitor shows)
+    preset: Option<String>,
+    /// Same as a preset by monitor count.
     count: Option<usize>,
+    /// A full custom layout.
     monitors: Option<Vec<MonitorSpec>>,
     overlay_disparity_px: Option<i16>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceP {
+    monitor: usize,
+    /// none | display:<n> | window:<title text>
+    source: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScaleP {
+    monitor: Option<usize>,
+    mode: ScaleMode,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanP {
+    monitor: usize,
+    dx: i32,
+    dy: i32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FocusP {
+    monitor: usize,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +165,7 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         }
         "show_card" => {
             let a: ShowCardP = p(params)?;
-            Ok(json!({"id": d.show_card(a.id, a.title, a.body, a.image_b64, a.ttl_ms)?}))
+            Ok(json!({"id": d.show_card_styled(a.id, a.style, a.title, a.body, a.image_b64, a.ttl_ms)?}))
         }
         "update_card" => {
             let a: UpdateCardP = p(params)?;
@@ -154,15 +186,46 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         }
         "set_work_layout" => {
             let a: LayoutP = p(params)?;
-            let mut l = match (a.count, a.monitors) {
-                (Some(n), None) => WorkLayout::default_for(n),
-                (None, Some(m)) => WorkLayout { monitors: m, overlay_disparity_px: 2 },
-                _ => return Err(RpcError::Params("give exactly one of `count` or `monitors`".into())),
+            let cur = d.layout();
+            let mut l = match (a.preset, a.count, a.monitors) {
+                (Some(name), None, None) => {
+                    let pr = Preset::parse(&name).ok_or_else(|| RpcError::Params(format!("unknown preset {name:?}; try single, two or three")))?;
+                    cur.with_preset_keeping_assignments(pr)
+                }
+                (None, Some(n), None) => cur.with_preset_keeping_assignments(Preset::from_count(n)),
+                (None, None, Some(m)) => WorkLayout { monitors: m, overlay_disparity_px: cur.overlay_disparity_px, preset: None },
+                _ => return Err(RpcError::Params("give exactly one of `preset`, `count` or `monitors`".into())),
             };
             if let Some(x) = a.overlay_disparity_px {
                 l.overlay_disparity_px = x;
             }
             d.set_work_layout(l)?;
+            Ok(json!({"layout": d.layout()}))
+        }
+        "next_layout" => Ok(json!({"preset": d.cycle_layout(true)?})),
+        "previous_layout" => Ok(json!({"preset": d.cycle_layout(false)?})),
+        "set_source" => {
+            let a: SourceP = p(params)?;
+            let s = SourceSpec::parse(&a.source).map_err(|e| RpcError::Params(e.to_string()))?;
+            d.set_source(a.monitor, s)?;
+            Ok(json!({"layout": d.layout()}))
+        }
+        "set_scale_mode" => {
+            let a: ScaleP = p(params)?;
+            d.set_scale_mode(a.monitor, a.mode)?;
+            Ok(json!({"layout": d.layout()}))
+        }
+        "pan_monitor" => {
+            let a: PanP = p(params)?;
+            d.pan_monitor(a.monitor, a.dx, a.dy)?;
+            Ok(json!({}))
+        }
+        "set_focus" => {
+            d.set_focus(p::<FocusP>(params)?.monitor)?;
+            Ok(json!({}))
+        }
+        "report_capture" => {
+            d.report_capture(params);
             Ok(json!({}))
         }
         "recentre" => {

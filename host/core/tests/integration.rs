@@ -608,3 +608,156 @@ async fn frame_stats_reported_by_the_compositor_show_in_status() {
     assert_eq!(st["compositor"]["frame_stats"]["window"], "preview");
     let _ = std::fs::remove_dir_all(&r.dir);
 }
+
+// ───────────── M3: work layout, sources, focus, FOV ─────────────
+
+use glassesd::worklayout::{Preset, ScaleMode, SourceSpec};
+
+#[tokio::test]
+async fn layout_presets_switch_keep_sources_and_notify_the_compositor() {
+    let mut r = rig("lay", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    assert_eq!(r.d.layout().preset, Some(Preset::Single));
+    r.d.set_source(0, SourceSpec::Display(0)).unwrap();
+    drain(&mut r.comp);
+    r.d.set_preset(Preset::Three).unwrap();
+    let cmds = drain(&mut r.comp);
+    assert!(cmds.iter().any(|c| matches!(c, CompositorCmd::Layout(l) if l.monitors.len() == 3)));
+    let l = r.d.layout();
+    assert_eq!(l.monitors[0].source, SourceSpec::Display(0), "assignment survives the preset change");
+    assert_eq!(l.monitors[1].source, SourceSpec::None);
+    assert_eq!(r.d.compositor_state()["layout"]["monitors"].as_array().unwrap().len(), 3);
+    // cycling wraps single -> two -> three -> single
+    assert_eq!(r.d.cycle_layout(true).unwrap(), Preset::Single);
+    assert_eq!(r.d.cycle_layout(true).unwrap(), Preset::Two);
+    assert_eq!(r.d.cycle_layout(false).unwrap(), Preset::Single);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn source_scale_pan_and_focus_api_with_validation() {
+    let r = rig("lay2", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    let token = "t".repeat(40);
+    let addr = api::serve(r.d.clone(), 0, token.clone()).await.unwrap();
+    let mut ws = ws_connect(addr, Some(&token), false).await.unwrap();
+    assert_eq!(rpc(&mut ws, 1, "set_work_layout", json!({"preset": "two"})).await["result"]["layout"]["monitors"].as_array().unwrap().len(), 2);
+    let v = rpc(&mut ws, 2, "set_source", json!({"monitor": 1, "source": "window:Terminal"})).await;
+    assert_eq!(v["result"]["layout"]["monitors"][1]["source"], "window:Terminal");
+    assert_eq!(rpc(&mut ws, 3, "set_source", json!({"monitor": 5, "source": "none"})).await["error"]["code"], -32602);
+    assert_eq!(rpc(&mut ws, 4, "set_source", json!({"monitor": 0, "source": "screen:1"})).await["error"]["code"], -32602);
+    let v = rpc(&mut ws, 5, "set_scale_mode", json!({"mode": "one_to_one"})).await;
+    assert!(v["result"]["layout"]["monitors"].as_array().unwrap().iter().all(|m| m["scale"] == "one_to_one"));
+    rpc(&mut ws, 6, "set_scale_mode", json!({"monitor": 0, "mode": "fit"})).await;
+    assert_eq!(r.d.layout().monitors[0].scale, ScaleMode::Fit);
+    assert_eq!(r.d.layout().monitors[1].scale, ScaleMode::OneToOne);
+    rpc(&mut ws, 7, "pan_monitor", json!({"monitor": 1, "dx": 30, "dy": -10})).await;
+    rpc(&mut ws, 8, "pan_monitor", json!({"monitor": 1, "dx": 5, "dy": 0})).await;
+    assert_eq!((r.d.layout().monitors[1].pan_x, r.d.layout().monitors[1].pan_y), (35, -10));
+    assert_eq!(rpc(&mut ws, 9, "set_focus", json!({"monitor": 1})).await["result"], json!({}));
+    assert_eq!(r.d.focus(), 1);
+    assert_eq!(rpc(&mut ws, 10, "set_focus", json!({"monitor": 2})).await["error"]["code"], -32602);
+    // bad layouts are refused with a reason and change nothing
+    assert_eq!(rpc(&mut ws, 11, "set_work_layout", json!({"preset": "huge"})).await["error"]["code"], -32602);
+    assert_eq!(rpc(&mut ws, 12, "set_work_layout", json!({"preset": "two", "count": 3})).await["error"]["code"], -32602);
+    assert_eq!(r.d.layout().monitors.len(), 2);
+    // custom monitors are validated against the central 35 degrees
+    let wide = json!({"monitors": [{"source": "none", "yaw_deg": -20.0, "width_deg": 20.0}, {"source": "none", "yaw_deg": 20.0, "width_deg": 20.0}]});
+    assert_eq!(rpc(&mut ws, 13, "set_work_layout", wide).await["error"]["code"], -32602);
+    // status shows the work state
+    let st = rpc(&mut ws, 14, "get_status", json!({})).await;
+    assert_eq!(st["result"]["work"]["focus"], 1);
+    assert_eq!(st["result"]["work"]["layout"]["preset"], "two");
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn ring_swipes_move_focus_between_monitors_and_tap_cycles_layout_without_cards() {
+    let r = rig("layring", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_preset(Preset::Three).unwrap();
+    assert_eq!(r.d.focus(), 0);
+    r.sim.ring(RingKind::SwipeNext);
+    until("focus 1", || r.d.focus() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.sim.ring(RingKind::SwipeNext);
+    until("focus 2", || r.d.focus() == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.sim.ring(RingKind::SwipeNext);
+    until("wraps to 0", || r.d.focus() == 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.sim.ring(RingKind::SwipePrev);
+    until("back to 2", || r.d.focus() == 2).await;
+    // tap with a card on screen dismisses the card and leaves the layout alone
+    r.d.show_card(None, "c".into(), "".into(), None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.sim.ring(RingKind::Tap);
+    until("card gone", || r.d.overlay_card_count() == 0).await;
+    assert_eq!(r.d.layout().preset, Some(Preset::Three));
+    // tap with nothing to dismiss steps to the next preset (three -> single)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.sim.ring(RingKind::Tap);
+    until("layout cycled", || r.d.layout().preset == Some(Preset::Single)).await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn layout_and_sources_survive_a_daemon_restart() {
+    let r = rig("laypersist", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_preset(Preset::Two).unwrap();
+    r.d.set_source(0, SourceSpec::Display(1)).unwrap();
+    r.d.set_source(1, SourceSpec::Window("Editor".into())).unwrap();
+    r.d.set_scale_mode(Some(1), ScaleMode::OneToOne).unwrap();
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", r.dir.to_str().unwrap())).unwrap();
+    let (d2, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(NoHardwareConnector) });
+    let l = d2.layout();
+    assert_eq!(l.preset, Some(Preset::Two));
+    assert_eq!(l.monitors[0].source, SourceSpec::Display(1));
+    assert_eq!(l.monitors[1].source, SourceSpec::Window("Editor".into()));
+    assert_eq!(l.monitors[1].scale, ScaleMode::OneToOne);
+    // a corrupt saved file falls back to the config default instead of crashing
+    std::fs::write(r.dir.join("work_layout.json"), "{oops").unwrap();
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[work]\npreset = \"three\"", r.dir.to_str().unwrap())).unwrap();
+    let (d3, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(NoHardwareConnector) });
+    assert_eq!(d3.layout().preset, Some(Preset::Three));
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn fov_follows_config_and_the_connected_panel() {
+    let sim = spawn(0, ModelConfig::default()).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("glasses-it-fov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // diagonal FOV is converted with the connected panel's aspect ratio (sim panel is 1920x1080)
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[display]\nfov_diag_deg = 41.0\n[device]\nstart_mode = \"work\"", dir.to_str().unwrap())).unwrap();
+    let (d, _c) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
+    let runner = d.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("fov applied", || (d.compositor_state()["fov_h_deg"].as_f64().unwrap() - 36.0).abs() < 0.2).await;
+    assert!(d.compositor_state()["fov_source"].as_str().unwrap().contains("fov_diag_deg"));
+    // default (no [display]) is the production target and says it is derived
+    let sim2 = spawn(0, ModelConfig::default()).await.unwrap();
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"work\"", dir.join("b").to_str().unwrap())).unwrap();
+    let (d2, _c2) = Daemon::new(cfg, Platform { display: Arc::new(FakeDisplay::new(vec![])), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim2.addr.to_string())) });
+    let runner = d2.clone();
+    tokio::spawn(async move { runner.run().await });
+    until("default", || d2.mode() == Mode::Work).await;
+    assert_eq!(d2.compositor_state()["fov_h_deg"], 38.7f32 as f64);
+    assert!(d2.compositor_state()["fov_source"].as_str().unwrap().contains("not measured"));
+    // bad FOV config is a startup error with a clear message
+    assert!(Config::from_toml("[display]\nfov_h_deg = 40.0\nfov_diag_deg = 45.0").unwrap_err().contains("[display]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn capture_report_from_the_compositor_shows_in_status() {
+    let r = rig("capstat", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    assert!(r.d.status().await["capture"].is_null());
+    r.d.report_capture(json!({"permission": "denied", "active": [], "message": "Screen Recording is off"}));
+    let st = r.d.status().await;
+    assert_eq!(st["capture"]["permission"], "denied");
+    assert!(st["capture"]["age_ms"].as_u64().unwrap() < 5000, "reports carry their age so a vanished compositor is visible");
+    let _ = std::fs::remove_dir_all(&r.dir);
+}

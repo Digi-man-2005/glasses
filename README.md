@@ -11,8 +11,8 @@ Two setups:
 - **STANDALONE**: plugged into a console through an HDMI-to-USB-C dock, no host software; ring and button
   still control dimming, brightness, 2D/side-by-side and sleep.
 
-**Status:** M1 done (protocol, simulator, daemon, firmware skeleton); M2 in review (compositor, test patterns,
-calibration tool). Nothing has run on real glasses yet.
+**Status:** M1 and M2 done (protocol, simulator, daemon, firmware skeleton, compositor, test patterns, calibration);
+M3 in review (WORK mode: capture, virtual monitors, overlay, Python SDK). Nothing has run on real glasses yet.
 Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See `docs/architecture.md`.
 
 ## Layout
@@ -26,7 +26,8 @@ Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See
 | `sim/` | mock glasses device speaking the real protocol over TCP |
 | `host/compositor/` | `glasses-compositor`: side-by-side renderer, preview window, test patterns, optics hook |
 | `tools/calibration/`, `tools/optics/` | `glasses-calibrate` alignment tool; optics files (identity + TEST warp) |
-| `sdk/` | planned (M3) |
+| `sdk/python/` | async Python client + examples (assistant card, ticker, mode toggle) |
+| `sdk/ts/` | planned |
 
 ## Build and test (macOS, Windows)
 
@@ -70,6 +71,8 @@ cd firmware && idf.py set-target esp32s3 && idf.py build
 
 - [Architecture](docs/architecture.md)
 - [Compositor, patterns, calibration](docs/compositor.md)
+- [WORK mode: capture, monitors, overlay](docs/work-mode.md)
+- [Python SDK](sdk/python/README.md)
 - [Local API](protocol/api.md)
 - [Protocol specification](protocol/spec.md)
 - [Setup](docs/setup.md)

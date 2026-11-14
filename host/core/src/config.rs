@@ -73,6 +73,8 @@ pub struct Config {
     pub modes: ModesCfg,
     pub input: InputCfg,
     pub imu: ImuCfg,
+    pub display: crate::fov::DisplayCfg,
+    pub work: crate::worklayout::WorkCfg,
     /// Override of the per-user config directory (calibration, token).
     pub config_dir: Option<PathBuf>,
 }
@@ -80,6 +82,8 @@ pub struct Config {
 impl Config {
     pub fn from_toml(s: &str) -> Result<Config, String> {
         let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        c.work.initial_layout().map_err(|e| format!("[work]: {e}"))?;
+        c.display.resolve(1920, 1080).map_err(|e| format!("[display]: {e}"))?;
         if c.device.start_mode == Mode::Game {
             return Err("device.start_mode = \"game\" is not allowed (OFF -> WORK -> GAME)".into());
         }

@@ -5,6 +5,9 @@
 //!   glassesctl pattern <crosshair|vertical|colorbars|text|checker|black|pacing|off>
 //!   glassesctl offset <left|right> <x> <y> [--no-save]    (pixels; saved to device+host unless --no-save)
 //!   glassesctl offset all <lx> <ly> <rx> <ry> [--no-save]
+//!   glassesctl layout <single|two|three|next|previous>   | focus <monitor>
+//!   glassesctl source <monitor> <none|display:N|window:TEXT>   | scale <fit|1:1> [monitor]
+//!   glassesctl pan <monitor> <dx> <dy>   | sources   (what can be captured, and what is)
 //!   glassesctl clear | recentre | anchor <on|off> | calibrate | raw <method> [json]
 //!   glassesctl watch            (print events)
 //! Env: GLASSES_PORT (47810), GLASSES_TOKEN_FILE (per-user config dir `token`).
@@ -61,6 +64,15 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(Some(match a.as_slice() {
         ["status"] => ("get_status".into(), json!({})),
+        ["layout", "next"] => ("next_layout".into(), json!({})),
+        ["layout", "previous"] => ("previous_layout".into(), json!({})),
+        ["layout", p @ ("single" | "two" | "three")] => ("set_work_layout".into(), json!({"preset": p})),
+        ["focus", m] => ("set_focus".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
+        ["source", m, spec] => ("set_source".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "source": spec})),
+        ["scale", mode @ ("fit" | "1:1")] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }})),
+        ["scale", mode @ ("fit" | "1:1"), m] => ("set_scale_mode".into(), json!({"mode": if *mode == "1:1" { "one_to_one" } else { "fit" }, "monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?})),
+        ["pan", m, dx, dy] => ("pan_monitor".into(), json!({"monitor": m.parse::<usize>().map_err(|_| "monitor must be a number")?, "dx": dx.parse::<i32>().map_err(|_| "dx must be an integer")?, "dy": dy.parse::<i32>().map_err(|_| "dy must be an integer")?})),
+        ["sources"] => ("get_status".into(), json!({"__select": "capture"})),
         ["pattern", name] => ("set_pattern".into(), json!({"name": name})),
         ["mode", m @ ("off" | "work" | "game")] => ("set_mode".into(), json!({"mode": m})),
         ["dim", v] => ("set_dimming".into(), json!({"permille": pct(v)?})),
@@ -181,6 +193,12 @@ async fn main() {
         }
         return;
     };
+    // `__select` is a client-side hint: print only that field of the result (e.g. `sources`)
+    let mut params = params;
+    let select = params.get("__select").and_then(|v| v.as_str()).map(str::to_string);
+    if let Some(o) = params.as_object_mut() {
+        o.remove("__select");
+    }
     ws.send(Message::Text(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string())).await.unwrap();
     while let Some(Ok(m)) = ws.next().await {
         let Message::Text(t) = m else { continue };
@@ -190,7 +208,11 @@ async fn main() {
                 eprintln!("error {}: {}", e["code"], e["message"].as_str().unwrap_or(""));
                 std::process::exit(1);
             }
-            println!("{}", serde_json::to_string_pretty(&v["result"]).unwrap());
+            let shown = match &select {
+                Some(k) => v["result"][k.as_str()].clone(),
+                None => v["result"].clone(),
+            };
+            println!("{}", serde_json::to_string_pretty(&shown).unwrap());
             return;
         }
     }
