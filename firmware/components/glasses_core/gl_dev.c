@@ -34,6 +34,12 @@ static void settings_of(const gl_dev_t *d, gl_settings_t *s) {
     s->dimming = d->persisted_dimming;
     s->mapping_n = GL_RING_KINDS;
     memcpy(s->mapping, d->mapping, GL_RING_KINDS);
+    s->bond_present = d->ring.bond.present;
+    s->bond_addr_type = d->ring.bond.addr_type;
+    memcpy(s->bond_addr, d->ring.bond.addr, 6);
+    memcpy(s->bond_name, d->ring.bond.name, sizeof s->bond_name);
+    s->hid_n = d->hid_n;
+    memcpy(s->hid, d->hid, sizeof s->hid);
 }
 
 int gl_dev_flush(gl_dev_t *d) {
@@ -98,10 +104,22 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
         int r = d->drv.store.load_settings(d->drv.store.ctx, &st);
         if (r == 0) {
             d->persisted_dimming = st.dimming;
+            d->hid_n = st.hid_n;
+            memcpy(d->hid, st.hid, sizeof d->hid);
             for (uint8_t k = 0; k < GL_RING_KINDS && k < st.mapping_n; k++)
                 if (st.mapping[k] <= GL_ACT_SLEEP_WAKE) d->mapping[k] = st.mapping[k]; /* invalid entries keep the default */
         } else if (r == -4) {
             d->store_fault = true; /* data was there but unusable: defaults applied, reported once */
+        }
+    }
+    gl_ringlink_init(&d->ring);
+    if (d->drv.store.load_settings) {
+        gl_settings_t bs;
+        if (d->drv.store.load_settings(d->drv.store.ctx, &bs) == 0 && bs.bond_present) {
+            gl_bond_t b = {true, bs.bond_addr_type, {0}, {0}};
+            memcpy(b.addr, bs.bond_addr, 6);
+            memcpy(b.name, bs.bond_name, sizeof bs.bond_name);
+            gl_ringlink_set_bond(&d->ring, &b);
         }
     }
     d->dimming = d->persisted_dimming;
@@ -243,6 +261,117 @@ void gl_dev_ring_event(gl_dev_t *d, uint32_t now, const rc_event_t *ev) {
     }
 }
 
+/* ---- ring link: events, feedback, hooks ---- */
+enum { FB_NONE = 0, FB_OPEN, FB_OK, FB_FAIL, FB_FORGET };
+/* steps alternate dip / gap, in ms; 0 ends the pattern. Multiples of 100 ms (the housekeeping tick is 50 ms). */
+static const uint16_t FB_STEPS[][8] = {
+    [FB_OPEN] = {200, 0},
+    [FB_OK] = {100, 100, 100, 0},
+    [FB_FAIL] = {100, 100, 100, 100, 100, 0},
+    [FB_FORGET] = {400, 0},
+};
+
+static void fb_start(gl_dev_t *d, uint8_t pattern, uint32_t now) {
+    if (d->host_owned) return; /* hosted: the host shows a notice, the picture is not interrupted */
+    d->fb_pattern = pattern;
+    d->fb_step = 0;
+    d->drv.panel.set_brightness(d->drv.panel.ctx, 40); /* dip */
+    d->fb_next = now + FB_STEPS[pattern][0];
+}
+
+static void fb_tick(gl_dev_t *d, uint32_t now) {
+    if (d->fb_pattern == FB_NONE || (int32_t)(now - d->fb_next) < 0) return;
+    const uint16_t *st = FB_STEPS[d->fb_pattern];
+    d->fb_step++;
+    if (st[d->fb_step] == 0 || d->fb_step >= 7) { /* done: back to the normal brightness */
+        d->fb_pattern = FB_NONE;
+        push_brightness(d);
+        return;
+    }
+    if (d->fb_step & 1) push_brightness(d); /* gap */
+    else d->drv.panel.set_brightness(d->drv.panel.ctx, 40);
+    d->fb_next = now + st[d->fb_step];
+}
+
+static void emit_ring_status(gl_dev_t *d, const gl_ringstatus_t *s) {
+    uint8_t p[8 + GL_RING_NAME_MAX + 1], *q = p;
+    *q++ = s->state;
+    *q++ = s->battery;
+    *q++ = s->reason;
+    *q++ = s->window_s;
+    wstr(&q, s->name);
+    d->emit(d->emit_ctx, GL_EV_RING_STATUS, p, (size_t)(q - p));
+}
+
+/* Deliver what the link manager decided: persist a changed bond, tell the host, give STANDALONE feedback. */
+static void ring_notices(gl_dev_t *d, uint32_t now) {
+    d->ring_connected = d->ring.connected;
+    if (d->ring.bond_dirty) { d->ring.bond_dirty = false; mark_dirty(d); }
+    gl_ringstatus_t n;
+    while (gl_ringlink_take_notice(&d->ring, &n)) {
+        emit_ring_status(d, &n);
+        fb_start(d, n.state == GL_RS_PAIRED ? FB_OK : n.state == GL_RS_FORGOTTEN ? FB_FORGET : FB_FAIL, now);
+    }
+}
+
+bool gl_dev_ring_may_bond(gl_dev_t *d, uint32_t now) { return gl_ringlink_may_bond(&d->ring, now); }
+void gl_dev_ring_connecting(gl_dev_t *d, uint32_t now) { d->last_now = now; gl_ringlink_connecting(&d->ring); ring_notices(d, now); }
+void gl_dev_ring_connected(gl_dev_t *d, uint32_t now) {
+    d->last_now = now;
+    gl_ringlink_connected(&d->ring);
+    gl_dev_ring_link_reset(d); /* a new link starts a new event sequence */
+    ring_notices(d, now);
+}
+void gl_dev_ring_disconnected(gl_dev_t *d, uint32_t now) { d->last_now = now; gl_ringlink_disconnected(&d->ring); d->tap_fired_on_down = false; ring_notices(d, now); }
+bool gl_dev_ring_bonded(gl_dev_t *d, uint32_t now, uint8_t addr_type, const uint8_t addr[6], const char *name) {
+    d->last_now = now;
+    bool ok = gl_ringlink_bonded(&d->ring, now, addr_type, addr, name);
+    if (ok) gl_dev_ring_link_reset(d);
+    ring_notices(d, now);
+    return ok;
+}
+void gl_dev_ring_pair_failed(gl_dev_t *d, uint32_t now, uint8_t reason) { d->last_now = now; gl_ringlink_pair_failed(&d->ring, reason); ring_notices(d, now); }
+void gl_dev_ring_incompatible(gl_dev_t *d, uint32_t now) { d->last_now = now; gl_ringlink_incompatible(&d->ring); ring_notices(d, now); }
+void gl_dev_ring_battery(gl_dev_t *d, uint8_t percent) { gl_ringlink_battery(&d->ring, percent); }
+void gl_dev_ring_open_window(gl_dev_t *d, uint32_t now) {
+    d->last_now = now;
+    gl_ringlink_open_window(&d->ring, now);
+    gl_ringstatus_t s;
+    gl_ringlink_status(&d->ring, now, &s);
+    emit_ring_status(d, &s);
+    fb_start(d, FB_OPEN, now);
+}
+void gl_dev_ring_forget(gl_dev_t *d, uint32_t now) {
+    d->last_now = now;
+    gl_ringlink_forget(&d->ring, now);
+    d->ring_connected = false;
+    gl_dev_ring_link_reset(d);
+    ring_notices(d, now);
+}
+
+void gl_dev_button_level(gl_dev_t *d, uint32_t now, bool down) {
+    d->last_now = now;
+    if (down && !d->btn_down) {
+        d->btn_down = true;
+        d->btn_down_at = now;
+        d->hold_forget_fired = false;
+    } else if (down && d->btn_down && !d->hold_forget_fired && now - d->btn_down_at >= GL_HOLD_FORGET_MS) {
+        d->hold_forget_fired = true;
+        d->long_pending = false;
+        gl_dev_ring_forget(d, now);
+    } else if (!down && d->btn_down) {
+        uint32_t held = now - d->btn_down_at;
+        d->btn_down = false;
+        if (!d->hold_forget_fired && held >= GL_HOLD_PAIR_MS) {
+            d->long_pending = false;
+            gl_dev_ring_open_window(d, now);
+        } else if (d->long_pending) {
+            d->long_pending = false;
+            if (!d->host_owned) gl_dev_ring_input(d, now, GL_RING_LONG); /* a long press acts on release */
+        }
+    }
+}
+
 void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {
     d->last_now = now;
     check_lease(d, now);
@@ -256,7 +385,7 @@ void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {
     switch (action) {
     case GL_BTN_CLICK: gl_dev_ring_input(d, now, GL_RING_TAP); break;
     case GL_BTN_DOUBLE: gl_dev_ring_input(d, now, GL_RING_DOUBLE); break;
-    case GL_BTN_LONG: gl_dev_ring_input(d, now, GL_RING_LONG); break;
+    case GL_BTN_LONG: d->long_pending = true; break; /* runs on release (gl_dev_button_level), unless it becomes a pairing hold */
     default: break;
     }
 }
@@ -280,6 +409,9 @@ void gl_dev_tick(gl_dev_t *d, uint32_t now) {
         d->emit(d->emit_ctx, GL_EV_FAULT, fp, sizeof fp);
     }
     check_lease(d, now);
+    gl_ringlink_tick(&d->ring, now);
+    ring_notices(d, now);
+    fb_tick(d, now);
     if (d->drv.temp.read_temp_x10) {
         int16_t t;
         if (d->drv.temp.read_temp_x10(d->drv.temp.ctx, &t) == 0) d->temp_x10 = t;
@@ -414,6 +546,31 @@ void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *re
         d->ram_calib.valid = true;
         if (d->drv.store.save_calib(d->drv.store.ctx, &d->ram_calib) != 0) { st = GL_ST_FLASH; break; }
         d->flash_calib = d->ram_calib;
+        break;
+    case GL_MSG_RING_PAIRING:
+        LEN(1);
+        if (a[0] > 1) { st = GL_ST_BAD_ARG; break; }
+        if (a[0]) gl_dev_ring_open_window(d, now);
+        else { gl_ringlink_close_window(&d->ring); ring_notices(d, now); }
+        break;
+    case GL_MSG_RING_FORGET: LEN(0); gl_dev_ring_forget(d, now); break;
+    case GL_MSG_GET_RING: {
+        LEN(0);
+        gl_ringstatus_t s;
+        gl_ringlink_status(&d->ring, now, &s);
+        *p++ = s.state; *p++ = s.battery; *p++ = s.reason; *p++ = s.window_s;
+        wstr(&p, s.name);
+        break;
+    }
+    case GL_MSG_SET_RING_MAPPING:
+        LEN(2);
+        if (gl_dev_set_mapping(d, a[0], a[1]) != 0) st = GL_ST_BAD_ARG;
+        break;
+    case GL_MSG_GET_RING_MAPPING:
+        LEN(0);
+        *p++ = GL_RING_KINDS;
+        memcpy(p, d->mapping, GL_RING_KINDS);
+        p += GL_RING_KINDS;
         break;
     case GL_MSG_HOST_CLAIM:
         LEN(2);

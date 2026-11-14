@@ -15,9 +15,14 @@ build-host/test_store: test/test_store.c test/flash_sim.h $(SRC)
 	mkdir -p build-host
 	$(CC) $(CFLAGS) test/test_store.c $(SRC) -o $@
 
-test: build-host/test_core build-host/test_store
+build-host/test_ring: test/test_ring.c test/flash_sim.h test/vectors_gen.h $(SRC)
+	mkdir -p build-host
+	$(CC) $(CFLAGS) test/test_ring.c $(SRC) -o $@
+
+test: build-host/test_core build-host/test_store build-host/test_ring
 	./build-host/test_core
 	./build-host/test_store
+	./build-host/test_ring
 	$(MAKE) -C $(RING) test
 
 clean:

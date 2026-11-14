@@ -109,13 +109,31 @@ void gl_settings_defaults(gl_settings_t *s) {
 
 size_t gl_settings_encode(const gl_settings_t *s, uint8_t *out) {
     size_t i = 0;
-    out[i++] = 1; /* encoding version */
+    out[i++] = 2; /* encoding version: v1 = dimming + mapping, v2 appends the bond and the HID table */
     out[i++] = (uint8_t)s->dimming;
     out[i++] = (uint8_t)(s->dimming >> 8);
     uint8_t n = s->mapping_n > GL_SETTINGS_MAP ? (uint8_t)GL_SETTINGS_MAP : s->mapping_n;
     out[i++] = n;
     memcpy(out + i, s->mapping, n);
-    return i + n;
+    i += n;
+    out[i++] = s->bond_present ? 1 : 0;
+    if (s->bond_present) {
+        out[i++] = s->bond_addr_type;
+        memcpy(out + i, s->bond_addr, 6);
+        i += 6;
+        size_t nl = strnlen(s->bond_name, 16);
+        out[i++] = (uint8_t)nl;
+        memcpy(out + i, s->bond_name, nl);
+        i += nl;
+    }
+    uint8_t hn = s->hid_n > GL_HID_MAP_MAX ? (uint8_t)GL_HID_MAP_MAX : s->hid_n;
+    out[i++] = hn;
+    for (uint8_t k = 0; k < hn; k++) {
+        out[i++] = (uint8_t)s->hid[k].usage;
+        out[i++] = (uint8_t)(s->hid[k].usage >> 8);
+        out[i++] = s->hid[k].target;
+    }
+    return i;
 }
 
 bool gl_settings_decode(const uint8_t *in, size_t n, gl_settings_t *s) {
@@ -127,7 +145,30 @@ bool gl_settings_decode(const uint8_t *in, size_t n, gl_settings_t *s) {
     gl_settings_defaults(&t);
     t.dimming = dim;
     t.mapping_n = (uint8_t)(mn > GL_SETTINGS_MAP ? GL_SETTINGS_MAP : mn);
-    memcpy(t.mapping, in + 4, t.mapping_n); /* bytes after the known fields (newer versions) are ignored */
+    memcpy(t.mapping, in + 4, t.mapping_n);
+    size_t i = 4 + mn;
+    if (in[0] >= 2 && i < n) { /* v2 tail: bond, then the HID table; anything after is a newer version, ignored */
+        size_t j = i;
+        bool ok = true;
+        if (in[j++]) {
+            if (j + 8 > n) ok = false;
+            else {
+                t.bond_present = true;
+                t.bond_addr_type = in[j++];
+                memcpy(t.bond_addr, in + j, 6);
+                j += 6;
+                size_t nl = in[j++];
+                if (nl > 16 || j + nl > n) ok = false;
+                else { memcpy(t.bond_name, in + j, nl); t.bond_name[nl] = 0; j += nl; }
+            }
+        }
+        if (ok && j < n) {
+            size_t hn = in[j++];
+            if (hn > GL_HID_MAP_MAX || j + hn * 3 > n) ok = false;
+            else for (size_t k = 0; k < hn; k++, j += 3) { t.hid[k].usage = (uint16_t)(in[j] | (in[j + 1] << 8)); t.hid[k].target = in[j + 2]; t.hid_n = (uint8_t)(k + 1); }
+        }
+        if (!ok) return false; /* a damaged tail: treat the whole record as unusable rather than half-trust it */
+    }
     *s = t;
     return true;
 }
@@ -160,7 +201,7 @@ static int fs_load_calib(void *ctx, gl_calib_t *c) {
 
 static int fs_save_settings(void *ctx, const gl_settings_t *s) {
     gl_flashstore_t *fs = ctx;
-    uint8_t b[4 + GL_SETTINGS_MAP];
+    uint8_t b[GL_SLOT_MAX_PAYLOAD];
     size_t n = gl_settings_encode(s, b);
     return gl_slot_save(&fs->settings, b, n, gl_slot_generation(&fs->settings) + 1);
 }

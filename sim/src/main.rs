@@ -50,11 +50,27 @@ async fn main() {
                 };
                 h.with_model(|m| { m.handle(0, Request::SimSetVideo { detected: d, width: w, height: hh, hz }); });
             }
+            ["ringlink", "peer", a, rest @ ..] => {
+                let name = rest.join(" ");
+                match *a {
+                    "disconnect" => h.ring_peer(0, &name),
+                    "connect" => h.ring_peer(1, &name),
+                    "pair" => h.ring_peer(2, &name),
+                    "authfail" => h.ring_peer(3, &name),
+                    "incompat" => h.ring_peer(4, &name),
+                    _ => println!("ringlink peer <connect|disconnect|pair NAME|authfail|incompat>"),
+                }
+            }
+            ["ringlink", "gesture", g] => {
+                if !h.ring_gesture(g) {
+                    println!("ringlink gesture <press|double|long|swipe_up|swipe_down>")
+                }
+            }
             ["lease-expire"] => h.with_model(|m| { m.handle(0, Request::SimLeaseExpire); }),
             ["unplug"] => h.disconnect_clients(),
             ["status"] => h.with_model(|m| println!("mode={:?} dim={} bright={} panel={} video={:?}/{:?} hosted={}", m.mode(), m.dimming(), m.applied_brightness(), m.panel_on(), m.video_setting(), m.video_detected(), m.host_owned())),
             ["quit"] => break,
-            _ => println!("commands: ring <tap|double|long|next|prev>, button <click|double|long>, temp <C>, video <none|2d|sbs>, lease-expire, unplug, status, quit"),
+            _ => println!("commands: ring <tap|double|long|next|prev|down|up|release>, ringlink peer <connect|disconnect|pair NAME|authfail|incompat>, ringlink gesture <press|double|long|swipe_up|swipe_down>, button <click|double|long>, temp <C>, video <none|2d|sbs>, lease-expire, unplug, status, quit"),
         }
     }
 }

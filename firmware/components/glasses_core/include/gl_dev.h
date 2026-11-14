@@ -5,6 +5,7 @@
 #define GL_DEV_H
 #include "gl_calib.h"
 #include "rc_proto.h"
+#include "gl_ringlink.h"
 #include "gl_drivers.h"
 #include "gl_frame.h"
 
@@ -21,8 +22,16 @@ enum {
     GL_MSG_GET_INFO = 1, GL_MSG_PING, GL_MSG_SET_MODE, GL_MSG_SET_BRIGHTNESS, GL_MSG_SET_DIMMING, GL_MSG_SET_PANEL_POWER,
     GL_MSG_SET_VIDEO_FORMAT, GL_MSG_SET_REFRESH_HINT, GL_MSG_SET_EYE_OFFSETS, GL_MSG_GET_CALIBRATION, GL_MSG_IMU_ENABLE,
     GL_MSG_IMU_RECENTRE, GL_MSG_SET_CALIBRATION, GL_MSG_SAVE_CALIBRATION, GL_MSG_HOST_CLAIM,
-    GL_EV_BUTTON = 0x0101, GL_EV_THERMAL = 0x0102, GL_EV_FAULT = 0x0103, GL_EV_VIDEO_FORMAT = 0x0104, GL_EV_RING = 0x0105
+    GL_MSG_RING_PAIRING, GL_MSG_RING_FORGET, GL_MSG_GET_RING, GL_MSG_SET_RING_MAPPING, GL_MSG_GET_RING_MAPPING,
+    GL_EV_BUTTON = 0x0101, GL_EV_THERMAL = 0x0102, GL_EV_FAULT = 0x0103, GL_EV_VIDEO_FORMAT = 0x0104, GL_EV_RING = 0x0105,
+    GL_EV_RING_STATUS = 0x0107
 };
+
+/* Glasses-button holds (while the button stays down): release after >= 5 s opens the ring pairing window,
+ * holding to 10 s forgets the bonded ring. A long press (0.6 s..5 s) acts on RELEASE so a pairing hold never
+ * also triggers it. */
+#define GL_HOLD_PAIR_MS 5000u
+#define GL_HOLD_FORGET_MS 10000u
 
 #define GL_IMU_RATE_MIN 200u     /* the anchor's latency budget depends on this */
 #define GL_IMU_RATE_DEFAULT 400u /* BNO086 game rotation vector: up to 400 Hz (confirm at bring-up) */
@@ -61,6 +70,13 @@ struct gl_dev {
     uint32_t lease_expires; /* valid when host_owned */
 
     uint8_t mapping[GL_RING_KINDS]; /* GL_ACT_*; flash-backed */
+    gl_hid_entry_t hid[GL_HID_MAP_MAX]; /* learned HID usage -> input table (flash-backed) */
+    uint8_t hid_n;
+    gl_ringlink_t ring;             /* bonded ring, pairing window, link state */
+    uint8_t fb_pattern, fb_step;    /* non-blocking brightness-pulse feedback (STANDALONE, no OSD) */
+    uint32_t fb_next;
+    bool btn_down, hold_forget_fired, long_pending;
+    uint32_t btn_down_at;
     rc_seq_t ring_seq;              /* ring event sequence tracking (drops reconnect replays) */
     bool tap_fired_on_down;         /* the immediate action already ran; swallow the classified press */
     uint32_t tap_fired_at;
@@ -101,6 +117,20 @@ void gl_dev_ring_input(gl_dev_t *d, uint32_t now_ms, uint8_t kind);
 void gl_dev_ring_event(gl_dev_t *d, uint32_t now_ms, const rc_event_t *ev);
 /* Forget the ring sequence state (new connection): the first event of a new link is always accepted. */
 void gl_dev_ring_link_reset(gl_dev_t *d);
+
+/* ---- ring link hooks for the BLE glue (all take the device lock's `now`) ---- */
+bool gl_dev_ring_may_bond(gl_dev_t *d, uint32_t now);
+void gl_dev_ring_connecting(gl_dev_t *d, uint32_t now);
+void gl_dev_ring_connected(gl_dev_t *d, uint32_t now);
+void gl_dev_ring_disconnected(gl_dev_t *d, uint32_t now);
+bool gl_dev_ring_bonded(gl_dev_t *d, uint32_t now, uint8_t addr_type, const uint8_t addr[6], const char *name);
+void gl_dev_ring_pair_failed(gl_dev_t *d, uint32_t now, uint8_t reason);
+void gl_dev_ring_incompatible(gl_dev_t *d, uint32_t now);
+void gl_dev_ring_battery(gl_dev_t *d, uint8_t percent);
+void gl_dev_ring_open_window(gl_dev_t *d, uint32_t now);
+void gl_dev_ring_forget(gl_dev_t *d, uint32_t now);
+/* The debounced level of the glasses' own button (call every 10 ms with the same level gl_button uses). */
+void gl_dev_button_level(gl_dev_t *d, uint32_t now, bool down);
 /* Edit the ring mapping (kind -> GL_ACT_*). Persisted. -1 on a bad kind/action. */
 int gl_dev_set_mapping(gl_dev_t *d, uint8_t kind, uint8_t action);
 void gl_dev_button_input(gl_dev_t *d, uint32_t now_ms, uint8_t action);

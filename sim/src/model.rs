@@ -26,6 +26,58 @@ impl Default for RingMapping {
     }
 }
 
+impl StandaloneAction {
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+    pub fn from_id(v: u8) -> Option<StandaloneAction> {
+        use StandaloneAction::*;
+        Some(match v {
+            0 => None,
+            1 => CycleDimming,
+            2 => ToggleVideo,
+            3 => BrightnessUp,
+            4 => BrightnessDown,
+            5 => SleepWake,
+            _ => return Option::None,
+        })
+    }
+}
+
+/// The ring link as the firmware's `gl_ringlink` manages it: one bonded ring, a 60 s pairing window,
+/// sequence tracking, transient notices (mirrors firmware/components/glasses_core/gl_ringlink.c).
+#[derive(Debug, Clone, Default)]
+pub struct RingLink {
+    pub bond: Option<String>,
+    pub connected: bool,
+    pub connecting: bool,
+    pub battery: Option<u8>,
+    pub window_until: Option<u64>,
+    pub seq: Option<u8>,
+    pub lost: u32,
+    pub dropped: u32,
+}
+
+pub const PAIR_WINDOW_MS: u64 = 60_000;
+
+impl RingLink {
+    pub fn status(&self, now_ms: u64) -> RingStatus {
+        let window = self.window_until.filter(|t| now_ms < *t);
+        let (state, window_s) = match window {
+            Some(t) => (RingState::PairingOpen, ((t - now_ms + 999) / 1000) as u8),
+            None if self.connected => (RingState::Connected, 0),
+            None if self.connecting => (RingState::Connecting, 0),
+            None if self.bond.is_some() => (RingState::Searching, 0),
+            None => (RingState::None, 0),
+        };
+        RingStatus { state, battery: self.battery, reason: 0, window_s, name: self.bond.clone().unwrap_or_default() }
+    }
+
+    fn notice(&self, state: RingState, reason: u8, name: &str) -> Event {
+        Event::RingStatus(RingStatus { state, battery: self.battery, reason, window_s: 0, name: name.chars().take(16).collect() })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub thermal_limit_x10: i16,
@@ -50,6 +102,7 @@ const SLOW_TICK_MS: u64 = 50;
 pub struct DeviceModel {
     cfg: ModelConfig,
     pub mapping: RingMapping,
+    pub ring: RingLink,
     mode: Mode,
     brightness_req: u16,
     dimming: u16,
@@ -84,6 +137,7 @@ impl DeviceModel {
         DeviceModel {
             cfg,
             mapping: RingMapping::default(),
+            ring: RingLink::default(),
             mode: Mode::Game, // STANDALONE default
             brightness_req: 800,
             dimming: 0,
@@ -281,6 +335,39 @@ impl DeviceModel {
                 ok(B::Empty)
             }
             Request::SimRingEvent(k) => (Status::Ok, B::Empty, self.ring_input(now_ms, k)),
+            Request::RingPairing { open } => {
+                if open {
+                    self.ring.window_until = Some(now_ms + PAIR_WINDOW_MS);
+                    let st = self.ring.status(now_ms);
+                    (Status::Ok, B::Empty, vec![Event::RingStatus(st)])
+                } else {
+                    self.ring.window_until = None;
+                    ok(B::Empty)
+                }
+            }
+            Request::RingForget => {
+                let name = self.ring.bond.take().unwrap_or_default();
+                self.ring.connected = false;
+                self.ring.connecting = false;
+                self.ring.battery = None;
+                self.ring.window_until = None;
+                self.ring.seq = None;
+                (Status::Ok, B::Empty, vec![self.ring.notice(RingState::Forgotten, 0, &name)])
+            }
+            Request::GetRing => ok(B::Ring(self.ring.status(now_ms))),
+            Request::SetRingMapping { kind, action } => match (kind < 8, StandaloneAction::from_id(action)) {
+                (true, Some(a)) => {
+                    self.mapping.0[kind as usize] = a;
+                    ok(B::Empty)
+                }
+                _ => (Status::BadArg, B::Empty, vec![]),
+            },
+            Request::GetRingMapping => ok(B::RingMapping(self.mapping.0.iter().map(|a| a.id()).collect())),
+            Request::SimRingPacket(bytes) => match glasses_proto::ring::EventPacket::decode(&bytes) {
+                Ok(p) => (Status::Ok, B::Empty, self.ring_packet(now_ms, p)),
+                Err(_) => (Status::BadArg, B::Empty, vec![]),
+            },
+            Request::SimRingPeer { action, name } => (Status::Ok, B::Empty, self.ring_peer(now_ms, action, &name)),
             Request::SimSetTemp(t) => {
                 self.temp_x10 = t;
                 ok(B::Empty)
@@ -371,6 +458,58 @@ impl DeviceModel {
         vec![]
     }
 
+    /// One ring event packet received over BLE: drop a replayed sequence number, count lost events,
+    /// then the same ownership rule / immediate-press rule as any ring event.
+    pub fn ring_packet(&mut self, now_ms: u64, p: glasses_proto::ring::EventPacket) -> Vec<Event> {
+        if self.ring.bond.is_none() || !self.ring.connected {
+            return vec![]; // events only arrive over a bonded, connected link
+        }
+        if let Some(last) = self.ring.seq {
+            let d = p.seq.wrapping_sub(last);
+            if d == 0 || d > 128 {
+                self.ring.dropped += 1;
+                return vec![];
+            }
+            self.ring.lost += d as u32 - 1;
+        }
+        self.ring.seq = Some(p.seq);
+        self.ring_input(now_ms, p.kind.to_glasses())
+    }
+
+    /// The remote end of the link (tests/console): 0 disconnect, 1 connect (bonded), 2 try to pair,
+    /// 3 pairing fails authentication, 4 incompatible protocol version.
+    pub fn ring_peer(&mut self, now_ms: u64, action: u8, name: &str) -> Vec<Event> {
+        match action {
+            0 => {
+                self.ring.connected = false;
+                self.ring.connecting = false;
+                self.ring.battery = None;
+                vec![]
+            }
+            1 if self.ring.bond.is_some() => {
+                self.ring.connected = true;
+                self.ring.connecting = false;
+                self.ring.seq = None; // a new link starts a new sequence
+                vec![]
+            }
+            2 => {
+                let open = self.ring.window_until.map_or(false, |t| now_ms < t);
+                if !open {
+                    return vec![self.ring.notice(RingState::PairFailed, ring_reason::WINDOW_CLOSED, name)];
+                }
+                let n: String = if name.is_empty() { "Ring".into() } else { name.chars().take(16).collect() };
+                self.ring.bond = Some(n.clone());
+                self.ring.window_until = None;
+                self.ring.connected = true;
+                self.ring.seq = None;
+                vec![self.ring.notice(RingState::Paired, 0, &n)]
+            }
+            3 => vec![self.ring.notice(RingState::PairFailed, ring_reason::AUTH_FAILED, name)],
+            4 => vec![self.ring.notice(RingState::Incompatible, ring_reason::INCOMPATIBLE, &self.ring.bond.clone().unwrap_or_default())],
+            _ => vec![],
+        }
+    }
+
     fn tap_is_immediate(&self) -> bool {
         let m = &self.mapping.0;
         m[RingKind::Tap as usize] != StandaloneAction::None && m[RingKind::DoubleTap as usize] == StandaloneAction::None && m[RingKind::LongPress as usize] == StandaloneAction::None
@@ -411,6 +550,12 @@ impl DeviceModel {
     /// Periodic housekeeping: lease expiry and thermal policy.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
         let mut ev = vec![];
+        if let Some(t) = self.ring.window_until {
+            if now_ms >= t {
+                self.ring.window_until = None;
+                ev.push(self.ring.notice(RingState::PairFailed, ring_reason::TIMEOUT, ""));
+            }
+        }
         // the firmware's slow tick runs every 50 ms; expiry is also decided at event time
         if now_ms >= self.last_slow_tick + SLOW_TICK_MS {
             self.last_slow_tick = now_ms;

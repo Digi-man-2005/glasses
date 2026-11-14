@@ -19,6 +19,7 @@ pub struct SimHandle {
     start: Instant,
     drop_tx: broadcast::Sender<()>,
     clients: Arc<std::sync::atomic::AtomicUsize>,
+    ring_seq: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl SimHandle {
@@ -33,6 +34,47 @@ impl SimHandle {
     pub fn ring(&self, kind: RingKind) {
         let now = self.now_ms();
         let ev = self.model.lock().unwrap().ring_input(now, kind);
+        for e in ev {
+            let _ = self.events.send(e);
+        }
+    }
+    /// The ring sends one raw event packet over the BLE service (sequence number assigned here).
+    pub fn ring_send(&self, kind: glasses_proto::ring::RingEv, arg: u8) {
+        let now = self.now_ms();
+        let seq = self.ring_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ring_packet(glasses_proto::ring::EventPacket { seq, kind, ts_ms: now as u32, arg });
+    }
+    /// Deliver a packet exactly as given (tests: replays, gaps).
+    pub fn ring_packet(&self, p: glasses_proto::ring::EventPacket) {
+        let now = self.now_ms();
+        let ev = self.model.lock().unwrap().ring_packet(now, p);
+        for e in ev {
+            let _ = self.events.send(e);
+        }
+    }
+    /// A whole gesture as the ring would send it: "press", "double", "long", "swipe_up", "swipe_down".
+    pub fn ring_gesture(&self, name: &str) -> bool {
+        use glasses_proto::ring::RingEv::*;
+        let seq: &[(glasses_proto::ring::RingEv, u8)] = match name {
+            "press" => &[(PressDown, 0), (PressUp, 0), (Press, 0)],
+            "double" => &[(PressDown, 0), (PressUp, 0), (PressDown, 0), (PressUp, 0), (DoublePress, 0)],
+            "long" => &[(PressDown, 0), (LongPressStart, 0), (PressUp, 0), (LongPressRelease, 0)],
+            "swipe_up" => &[(SwipeUp, 120)],
+            "swipe_down" => &[(SwipeDown, 120)],
+            _ => return false,
+        };
+        for (k, a) in seq {
+            self.ring_send(*k, *a);
+        }
+        true
+    }
+    /// The ring end of the link: 0 disconnect, 1 connect, 2 try to pair, 3 auth failure, 4 incompatible.
+    pub fn ring_peer(&self, action: u8, name: &str) {
+        let now = self.now_ms();
+        if matches!(action, 1 | 2) {
+            self.ring_seq.store(0, std::sync::atomic::Ordering::SeqCst); // a new link starts a new sequence
+        }
+        let ev = self.model.lock().unwrap().ring_peer(now, action, name);
         for e in ev {
             let _ = self.events.send(e);
         }
@@ -57,7 +99,7 @@ pub async fn spawn(port: u16, cfg: ModelConfig) -> std::io::Result<SimHandle> {
     let (events, _) = broadcast::channel(1024);
     let (drop_tx, _) = broadcast::channel(4);
     let start = Instant::now();
-    let h = SimHandle { addr, model: Arc::new(Mutex::new(DeviceModel::new(cfg, 0))), events, start, drop_tx, clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)) };
+    let h = SimHandle { addr, model: Arc::new(Mutex::new(DeviceModel::new(cfg, 0))), events, start, drop_tx, clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)), ring_seq: Arc::new(std::sync::atomic::AtomicU8::new(0)) };
     info!(%addr, "simulator listening");
 
     // housekeeping + IMU ticker

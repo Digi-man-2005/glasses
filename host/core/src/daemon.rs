@@ -223,6 +223,8 @@ struct State {
     video_setting: Option<VideoFormat>,
     thermal: Option<(ThermalLevel, u16, i16)>,
     ring_on_glasses: bool,
+    /// The ring link as last reported by the glasses (steady states only).
+    ring: Option<RingStatus>,
     display_warning: Option<String>,
     vrr: bool,
     display_last: Option<Value>,
@@ -276,6 +278,10 @@ pub struct OrientMsg {
 
 pub fn unix_us() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
+fn st_ring_set(inner: &Inner, r: RingStatus) {
+    inner.state.lock().unwrap().ring = Some(r);
 }
 
 /// Software part of the head-motion budget (orientation received -> frame submitted).
@@ -431,6 +437,9 @@ impl Daemon {
             st.ring_on_glasses = client.info.state.ring_connected;
         }
         self.0.router.lock().unwrap().glasses_ring_connected = client.info.state.ring_connected;
+        if let Ok(ResponseBody::Ring(r)) = client.call(Request::GetRing).await {
+            st_ring_set(&self.0, r);
+        }
 
         if let Err(e) = self.on_connected(&client).await {
             warn!(error = %e, "post-connect setup failed");
@@ -534,6 +543,83 @@ impl Daemon {
         self.send_offsets(current.offsets).await;
     }
 
+    // ───────────────────────── ring link ─────────────────────────
+
+    /// What the user is told for a ring status ("Ring paired: <name>", ...); None = nothing to say.
+    pub fn ring_text(s: &RingStatus) -> Option<String> {
+        let why = |r: u8| match r {
+            ring_reason::TIMEOUT => "no ring found in time",
+            ring_reason::AUTH_FAILED => "authentication failed",
+            ring_reason::WINDOW_CLOSED => "pairing window is closed",
+            ring_reason::INCOMPATIBLE => "ring protocol version not supported",
+            ring_reason::BOND_LOST => "bond lost",
+            _ => "error",
+        };
+        match s.state {
+            RingState::Paired => Some(format!("Ring paired: {}", s.name)),
+            RingState::PairFailed => Some(format!("Ring pairing failed: {}", why(s.reason))),
+            RingState::Forgotten => Some("Ring forgotten".into()),
+            RingState::Incompatible => Some("Ring not supported (protocol version)".into()),
+            RingState::PairingOpen => Some(format!("Ring pairing open ({} s)", s.window_s)),
+            _ => None,
+        }
+    }
+
+    async fn on_ring_status(&self, s: RingStatus) {
+        let steady = matches!(s.state, RingState::None | RingState::Searching | RingState::Connecting | RingState::Connected | RingState::PairingOpen);
+        if steady {
+            self.0.state.lock().unwrap().ring = Some(s.clone());
+        }
+        let text = Self::ring_text(&s);
+        if let Some(t) = &text {
+            let now = self.now_ms();
+            self.0.overlay.lock().unwrap().notify(t.clone(), 6000, now);
+            self.push_overlay();
+        }
+        self.emit("ring_status", json!({"state": s.state, "name": s.name, "reason": s.reason, "battery": s.battery, "window_s": s.window_s, "text": text}));
+        // fold the transient result into the steady picture (connected / searching / none)
+        if let Ok(d) = self.device().await {
+            if let Ok(ResponseBody::Ring(cur)) = d.call(Request::GetRing).await {
+                self.0.router.lock().unwrap().glasses_ring_connected = cur.state == RingState::Connected;
+                self.0.state.lock().unwrap().ring = Some(cur);
+            }
+        }
+    }
+
+    pub async fn get_ring(&self) -> Result<RingStatus, RpcError> {
+        match self.device().await?.call(Request::GetRing).await? {
+            ResponseBody::Ring(s) => {
+                self.0.state.lock().unwrap().ring = Some(s.clone());
+                Ok(s)
+            }
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    /// Open (or close) the 60 s window in which a new ring may bond.
+    pub async fn ring_pairing(&self, open: bool) -> Result<RingStatus, RpcError> {
+        self.device().await?.call(Request::RingPairing { open }).await?;
+        self.get_ring().await
+    }
+
+    pub async fn forget_ring(&self) -> Result<RingStatus, RpcError> {
+        self.device().await?.call(Request::RingForget).await?;
+        self.get_ring().await
+    }
+
+    pub async fn set_ring_mapping(&self, kind: u8, action: u8) -> Result<Vec<u8>, RpcError> {
+        let d = self.device().await?;
+        d.call(Request::SetRingMapping { kind, action }).await?;
+        self.get_ring_mapping().await
+    }
+
+    pub async fn get_ring_mapping(&self) -> Result<Vec<u8>, RpcError> {
+        match self.device().await?.call(Request::GetRingMapping).await? {
+            ResponseBody::RingMapping(m) => Ok(m),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
     // ───────────────────────── device events ─────────────────────────
 
     async fn on_device_event(&self, e: Event) {
@@ -553,6 +639,7 @@ impl Daemon {
                     self.push_overlay();
                 }
             }
+            Event::RingStatus(s) => self.on_ring_status(s).await,
             Event::Fault { code, detail } => {
                 error!(code, detail, "device fault");
                 self.emit("fault", json!({"code": code, "detail": detail}));
@@ -1363,6 +1450,7 @@ impl Daemon {
             "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
             "display_warning": st.display_warning,
             "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
+            "ring": st.ring.as_ref().map(|r| json!({"state": r.state, "name": r.name, "battery": r.battery, "window_s": r.window_s})),
             "anchor": self.0.anchor.load(Ordering::SeqCst),
             "anchor_latency": self.anchor_latency_json(),
             "overlay": {"cards": cards, "toasts": toasts},

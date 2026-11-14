@@ -107,6 +107,29 @@ struct InjectP {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RingPairingP {
+    open: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RingMapP {
+    kind: u8,
+    action: u8,
+}
+
+fn ring_json(s: &glasses_proto::RingStatus) -> Value {
+    json!({"state": s.state, "name": s.name, "battery": s.battery, "window_s": s.window_s, "reason": s.reason})
+}
+
+const RING_KIND_NAMES: [&str; 8] = ["tap", "double_tap", "long_press", "swipe_next", "swipe_prev", "long_release", "press_down", "press_up"];
+const RING_ACTION_NAMES: [&str; 6] = ["none", "cycle_dimming", "toggle_video", "brightness_up", "brightness_down", "sleep_wake"];
+
+fn ring_mapping_json(m: &[u8]) -> Value {
+    Value::Object(m.iter().enumerate().map(|(i, a)| (RING_KIND_NAMES.get(i).copied().unwrap_or("?").to_string(), json!(RING_ACTION_NAMES.get(*a as usize).copied().unwrap_or("?")))).collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnchorP {
     enabled: bool,
 }
@@ -236,6 +259,14 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
             let note = d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
             Ok(json!({"notice": note}))
         }
+        "get_ring" => Ok(ring_json(&d.get_ring().await?)),
+        "ring_pairing" => Ok(ring_json(&d.ring_pairing(p::<RingPairingP>(params)?.open).await?)),
+        "forget_ring" => Ok(ring_json(&d.forget_ring().await?)),
+        "set_ring_mapping" => {
+            let a = p::<RingMapP>(params)?;
+            Ok(json!({"mapping": ring_mapping_json(&d.set_ring_mapping(a.kind, a.action).await?)}))
+        }
+        "get_ring_mapping" => Ok(json!({"mapping": ring_mapping_json(&d.get_ring_mapping().await?)})),
         "report_anchor" => {
             d.report_anchor(params);
             Ok(json!({}))

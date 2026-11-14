@@ -45,10 +45,23 @@ uint32_t gl_slot_generation(gl_slot_t *s);
 
 /* ---- user settings (remembered across power cycles) ---- */
 #define GL_SETTINGS_MAP 16u
+#define GL_HID_MAP_MAX 16u
+typedef struct {
+    uint16_t usage; /* HID usage (keyboard 0x07xx, consumer 0x0C00+code) */
+    uint8_t target; /* GL_HID_* */
+} gl_hid_entry_t;
+enum { GL_HID_BUTTON = 0, GL_HID_SWIPE_UP = 1, GL_HID_SWIPE_DOWN = 2 };
+
 typedef struct {
     uint16_t dimming;                 /* permille, GAME-mode dimming remembered in STANDALONE */
     uint8_t mapping[GL_SETTINGS_MAP]; /* ring kind -> action; unused entries 0 */
     uint8_t mapping_n;                /* how many entries are meaningful */
+    /* v2: the one bonded ring and the HID usage table */
+    bool bond_present;
+    uint8_t bond_addr_type, bond_addr[6];
+    char bond_name[17];
+    gl_hid_entry_t hid[GL_HID_MAP_MAX];
+    uint8_t hid_n;
 } gl_settings_t;
 
 void gl_settings_defaults(gl_settings_t *s);

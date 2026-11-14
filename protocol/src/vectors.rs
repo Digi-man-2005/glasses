@@ -130,6 +130,12 @@ pub fn generate() -> Value {
         ("save_calibration", Request::SaveCalibration),
         ("host_claim", Request::HostClaim { lease_ms: 2000 }),
         ("set_calibration", Request::SetCalibration(sample_calib())),
+        ("ring_pairing_open", Request::RingPairing { open: true }),
+        ("ring_pairing_close", Request::RingPairing { open: false }),
+        ("ring_forget", Request::RingForget),
+        ("get_ring", Request::GetRing),
+        ("set_ring_mapping", Request::SetRingMapping { kind: 6, action: 5 }),
+        ("get_ring_mapping", Request::GetRingMapping),
     ];
     let frames: Vec<Value> = reqs
         .iter()
@@ -143,6 +149,8 @@ pub fn generate() -> Value {
         ("ring_tap", Event::Ring { kind: RingKind::Tap, ts_ms: 1000 }),
         ("thermal", Event::Thermal { temp_c_x10: 480, level: ThermalLevel::Reduced, cap_permille: 800 }),
         ("video_changed", Event::VideoFormatChanged { detected: Detected::Sbs, width: 3840, height: 1080, hz: 90 }),
+        ("ring_status_paired", Event::RingStatus(RingStatus { state: RingState::Paired, battery: Some(64), reason: 0, window_s: 0, name: "Ring-7".into() })),
+        ("ring_status_failed", Event::RingStatus(RingStatus { state: RingState::PairFailed, battery: None, reason: ring_reason::AUTH_FAILED, window_s: 0, name: String::new() })),
     ];
     let events: Vec<Value> = evs.iter().map(|(n, e)| json!({"name": n, "wire": hex(&frame::encode(&e.to_frame(1)).unwrap())})).collect();
     let calib = sample_calib();
@@ -151,6 +159,8 @@ pub fn generate() -> Value {
         {"name": "get_info", "msg": id::GET_INFO, "wire": resp(id::GET_INFO, ResponseBody::Info(Box::new(fixture_info())))},
         {"name": "ping", "msg": id::PING, "wire": resp(id::PING, ResponseBody::Pong { nonce: 5, uptime_ms: 9 })},
         {"name": "get_calibration", "msg": id::GET_CALIBRATION, "wire": resp(id::GET_CALIBRATION, ResponseBody::Calibration(Box::new(calib.clone())))},
+        {"name": "get_ring", "msg": id::GET_RING, "wire": resp(id::GET_RING, ResponseBody::Ring(RingStatus { state: RingState::Connected, battery: Some(87), reason: 0, window_s: 0, name: "Ring-7".into() }))},
+        {"name": "get_ring_mapping", "msg": id::GET_RING_MAPPING, "wire": resp(id::GET_RING_MAPPING, ResponseBody::RingMapping(vec![1, 2, 5, 3, 4, 0, 0, 0]))},
     ]);
     json!({
         "crc16_check": {"input_ascii": "123456789", "crc": 0x29B1},
