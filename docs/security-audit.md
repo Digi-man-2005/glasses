@@ -11,7 +11,7 @@ Scope: secrets, personal data, capture privacy, local API, BLE, CI, memory. Seve
 | 3 | Logs | `tungstenite` logged the full handshake **including the `Authorization: Bearer` token** at TRACE. | M | fixed: `glassesd::log_filter()` caps it at warn; `host/core/tests/log_privacy.rs` proves card/toast text, window specs and the token are absent at TRACE |
 | 3 | Files | Saved layout (contains window titles) used default permissions. | L | fixed: 0600 + test |
 | 3 | Logs | Compositor logs monitor hardware names at info and echoes RPC error text from glassesd. | L | open (no user content found by tests) |
-| 3 | Windows | Token file has no ACL restriction (`TODO(platform)`). | M | **open: needs your decision** |
+| 3 | Windows | Token file has no ACL restriction (`TODO(platform)`). | M | fixed (cannot run here; type-checked for `x86_64-pc-windows-msvc`): protected DACL with one allow entry for the current user, set before the secret is written (`host/core/src/private_file.rs`). Windows CI test checks the DACL with our code and independently with `icacls` |
 | 4 | API | Bound to 127.0.0.1 only, peer loopback check, `Origin` header refused (403, also `null`). | - | tested in `host/core/tests/api_security.rs` |
 | 4 | API | Token was accepted in the URL query (ends up in logs/history). | M | fixed: header only; any `token`/`access_token` query param is a 400 even with a valid header. CLI, compositor, calibration tool, Python SDK and `protocol/api.md` updated |
 | 4 | API | A pre-existing world-readable token file was kept as is. | L | fixed: tightened to 0600 on load (+ test) |

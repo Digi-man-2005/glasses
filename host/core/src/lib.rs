@@ -23,6 +23,7 @@ pub mod input;
 pub mod mode;
 pub mod overlay;
 pub mod pattern;
+pub mod private_file;
 pub mod rpc;
 pub mod video;
 pub mod worklayout;

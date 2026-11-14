@@ -70,6 +70,12 @@ jobs:
         run: cargo build --workspace --all-targets
       - name: Test (protocol, daemon, compositor, simulator integration)
         run: cargo test --workspace --no-fail-fast
+      - name: Windows ACL of private files (token, layout), checked with our code and with icacls
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test -p glassesd --lib private_file -- --nocapture
+          cargo test -p glassesd --lib api::tests::a_world_readable_token_file_is_tightened_not_trusted
       - name: GPU adapter report (offscreen tests run, or skip, on this runner)
         shell: bash
         run: cargo test -p glasses-compositor --test gpu --test gpu_work --test gpu_anchor --test gpu_burnin -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sed -E 's/^test [a-z_0-9]+ \.\.\. //' | sort | uniq -c

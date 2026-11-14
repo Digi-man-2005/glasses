@@ -300,15 +300,7 @@ impl LayoutStore {
         let tmp = self.path.with_extension("json.tmp");
         // the layout contains window titles (what you are looking at): owner-only, like the token
         let bytes = serde_json::to_vec_pretty(l).expect("serialisable");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(&bytes).map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        crate::private_file::write_private(&tmp, &bytes).map_err(|e| e.to_string())?;
         std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
     }
 }

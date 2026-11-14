@@ -33,31 +33,17 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
-#[cfg(unix)]
 fn tighten_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(m) = std::fs::metadata(path) {
-        if m.permissions().mode() & 0o077 != 0 {
-            warn!(path = %path.display(), "the API token file was readable by others: set to owner-only (0600)");
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if !crate::private_file::is_owner_only(path).unwrap_or(false) {
+        warn!(path = %path.display(), "the API token file was accessible to others: restricting it to the current user");
+        if let Err(e) = crate::private_file::restrict_to_owner(path) {
+            warn!(path = %path.display(), "could not restrict the token file: {e}");
         }
     }
 }
 
-#[cfg(not(unix))]
-fn tighten_permissions(_path: &Path) {}
-
-#[cfg(unix)]
 fn write_private(path: &Path, s: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(s.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, s: &str) -> std::io::Result<()> {
-    std::fs::write(path, s) // TODO(platform): restrict ACL on Windows
+    crate::private_file::write_private(path, s.as_bytes())
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -188,19 +174,20 @@ mod tests {
 
     #[test]
     fn a_world_readable_token_file_is_tightened_not_trusted() {
+        let dir = std::env::temp_dir().join(format!("glasses-tokperm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("token");
+        std::fs::write(&p, "a".repeat(64)).unwrap(); // default permissions: unix 0644 / Windows inherited ACL
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("glasses-tokperm-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let p = dir.join("token");
-            std::fs::write(&p, "a".repeat(64)).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(load_or_create_token(&p).unwrap(), "a".repeat(64));
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-            let _ = std::fs::remove_dir_all(dir);
         }
+        assert!(!crate::private_file::is_owner_only(&p).unwrap(), "precondition: the fresh file is not private yet");
+        assert_eq!(load_or_create_token(&p).unwrap(), "a".repeat(64));
+        assert!(crate::private_file::is_owner_only(&p).unwrap(), "loading the token fixed its permissions/ACL");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -219,11 +206,7 @@ mod tests {
         let t1 = load_or_create_token(&p).unwrap();
         assert_eq!(t1.len(), 64);
         assert_eq!(load_or_create_token(&p).unwrap(), t1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert!(crate::private_file::is_owner_only(&p).unwrap(), "a new token file is owner-only (0600 / current-user ACL)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
