@@ -1,0 +1,25 @@
+[package]
+name = "glasses-compositor"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "glasses_compositor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glasses-compositor"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = "1.25.2"
+fontdue = "0.9.5"
+glasses-proto.workspace = true
+glassesd = { path = "../core" }
+png = "0.18.1"
+pollster = "1.0.1"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu = "30.0.2"
+winit = "0.30.13"

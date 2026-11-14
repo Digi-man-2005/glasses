@@ -1,0 +1,5 @@
+//! Side-by-side compositor for the glasses: geometry, test patterns, frame statistics,
+//! optical-correction hook, GPU renderer and the window application.
+pub mod frame;
+pub mod geometry;
+pub mod patterns;
