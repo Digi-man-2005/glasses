@@ -254,7 +254,7 @@ pub struct Inner {
     input_tx: mpsc::UnboundedSender<InputEvent>,
     comp_state: Mutex<CompState>,
     layout_store: LayoutStore,
-    capture_report: Mutex<Option<Value>>,
+    capture_report: Mutex<Option<(Instant, Value)>>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
@@ -956,7 +956,7 @@ impl Daemon {
 
     /// The compositor reports what it can capture, what it is capturing, permission state and latency.
     pub fn report_capture(&self, v: Value) {
-        *self.0.capture_report.lock().unwrap() = Some(v);
+        *self.0.capture_report.lock().unwrap() = Some((Instant::now(), v));
     }
 
     fn spawn_overlay_expiry(&self) {
@@ -1228,7 +1228,12 @@ impl Daemon {
             "anchor": self.0.anchor.load(Ordering::SeqCst),
             "overlay": {"cards": cards, "toasts": toasts},
             "work": {"layout": self.0.layout.lock().unwrap().clone(), "focus": self.0.comp_state.lock().unwrap().focus, "fov_h_deg": self.0.comp_state.lock().unwrap().fov_h_deg, "fov_source": self.0.comp_state.lock().unwrap().fov_source.clone()},
-            "capture": self.0.capture_report.lock().unwrap().clone(),
+            "capture": self.0.capture_report.lock().unwrap().as_ref().map(|(at, v)| {
+                // a report from a compositor that has gone away must not look current
+                let mut v = v.clone();
+                v["age_ms"] = json!(at.elapsed().as_millis() as u64);
+                v
+            }),
             "calibration": {"valid": cal.valid, "generation": cal.generation, "offsets": cal.offsets, "in_progress": self.0.calib.lock().unwrap().is_some()},
             "last_overlay_latency_us": self.0.last_overlay_latency_us.load(Ordering::Relaxed),
             "pattern": self.pattern(),

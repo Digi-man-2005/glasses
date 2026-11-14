@@ -758,5 +758,6 @@ async fn capture_report_from_the_compositor_shows_in_status() {
     r.d.report_capture(json!({"permission": "denied", "active": [], "message": "Screen Recording is off"}));
     let st = r.d.status().await;
     assert_eq!(st["capture"]["permission"], "denied");
+    assert!(st["capture"]["age_ms"].as_u64().unwrap() < 5000, "reports carry their age so a vanished compositor is visible");
     let _ = std::fs::remove_dir_all(&r.dir);
 }

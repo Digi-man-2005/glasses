@@ -24,3 +24,8 @@ calibration/*.json
 *.pyc
 __pycache__/
 node_modules/
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+sdk/python/build/
