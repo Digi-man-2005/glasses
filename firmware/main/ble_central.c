@@ -337,7 +337,7 @@ static int gap_cb(struct ble_gap_event *ev, void *arg) {
 /* ───────── public ───────── */
 
 void ble_central_start(void) {
-    ble_hs_id_infer_auto(0, &C.own_type);
+    ble_hs_id_infer_auto(1, &C.own_type); /* private (resolvable) own address, enabled in on_sync (ble_ring.c) */
     reset_state();
 }
 

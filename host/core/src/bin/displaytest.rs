@@ -18,6 +18,9 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
+    if glasses_proto::early_exit("glassesd-displaytest", "glassesd-displaytest <normal|panic|abort|sleep|live> --backend <spec> --guard <path> --journal <path>\n  test harness for the display-restore proofs. `live` changes a REAL display and is only for supervised use.") {
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let scenario = args.get(1).cloned().unwrap_or_default();
     let (Some(spec), Some(guard), Some(journal)) = (arg(&args, "--backend"), arg(&args, "--guard"), arg(&args, "--journal")) else {

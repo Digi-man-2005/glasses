@@ -9,6 +9,7 @@ use crate::gpu_work::{MonitorDraw, OverlayDraw, WorkPlan};
 use crate::layer::Layer;
 use crate::monitors;
 use crate::overlay_render::{self, Notice, Scene};
+use crate::screen_burnin::{IdleState, ScreenProtect};
 use glassesd::daemon::OverlaySnapshot;
 use glassesd::fov::Projection;
 use glassesd::worklayout::{SourceSpec, WorkLayout};
@@ -38,6 +39,10 @@ pub struct WorkState {
     slots: Vec<SourceSpec>,
     sizes: Vec<Option<(u32, u32)>>,
     burn: BurnIn,
+    /// Burn-in protection for the monitors (orbit, static-region dimming, idle policy).
+    pub protect: ScreenProtect,
+    last_dim_flag: bool,
+    last_blank: bool,
     started: Instant,
     overlay_changed_at: Instant,
     overlay_dirty: bool,
@@ -61,6 +66,9 @@ impl WorkState {
             slots: vec![],
             sizes: vec![],
             burn,
+            protect: ScreenProtect::new(0.0),
+            last_dim_flag: false,
+            last_blank: false,
             started: now,
             overlay_changed_at: now,
             overlay_dirty: true,
@@ -88,6 +96,27 @@ impl WorkState {
     pub fn set_focus(&mut self, i: usize) {
         self.focus = i.min(self.layout.monitors.len().saturating_sub(1));
         self.overlay_dirty = true;
+    }
+
+    /// Input happened (ring, button, API): the display is not idle.
+    pub fn activity(&mut self, now: Instant) {
+        self.protect.idle.input((now - self.started).as_secs_f64());
+        self.overlay_dirty |= self.last_dim_flag; // the marker may need to go
+    }
+
+    /// Focus mode: pause idle dim/blank (the orbit and static dimming keep working).
+    pub fn set_focus_mode(&mut self, on: bool) {
+        self.protect.idle.focus_mode = on;
+        self.overlay_dirty = true;
+    }
+
+    pub fn set_burn_in(&mut self, cfg: crate::screen_burnin::BurnInCfg) {
+        self.protect.cfg = cfg;
+    }
+
+    /// The anchored GAME view uses the GAME values, everything else the WORK values.
+    pub fn set_game(&mut self, game: bool) {
+        self.protect.game = game;
     }
 
     pub fn set_fov(&mut self, h_deg: f32) {
@@ -157,6 +186,7 @@ impl WorkState {
         for (slot, spec) in self.slots.clone().iter().enumerate() {
             if let Some(f) = self.capture.take_frame(spec) {
                 self.sizes[slot] = Some((f.w, f.h));
+                self.protect.frame(slot, f.w, f.h, &f.bgra, (now - self.started).as_secs_f64());
                 self.pending.push(f.captured_at);
                 self.uploads_total += 1;
                 uploads.push((slot, f));
@@ -172,6 +202,16 @@ impl WorkState {
             self.overlay_dirty = true;
         }
 
+        // burn-in protection: orbit shift, static-region dim maps, idle factor
+        let now_s = (now - self.started).as_secs_f64();
+        let prot = self.protect.tick(now_s, self.slots.len());
+        let blank = prot.idle_state == IdleState::Blank;
+        if blank != self.last_blank || prot.dimming_active != self.last_dim_flag {
+            self.last_blank = blank;
+            self.last_dim_flag = prot.dimming_active;
+            self.overlay_dirty = true;
+        }
+
         // placements
         let proj = Projection::new(self.fov_h_deg, self.eye.w, self.eye.h);
         let mut plan = WorkPlan::default();
@@ -183,19 +223,29 @@ impl WorkState {
                 if i == self.focus {
                     focus_rect = Some(p.dest);
                 }
+                let mut p = p;
+                p.dest.x += prot.shift.0; // the whole picture orbits together, the same in both eyes
+                p.dest.y += prot.shift.1;
                 plan.monitors.push(MonitorDraw { slot, placement: p });
+                plan.dimmaps.push(prot.dimmaps.get(slot).cloned().flatten());
             }
         }
+        plan.dim = if prot.idle_factor < 0.999 { Some(prot.idle_factor) } else { None };
 
         let mut overlay = None;
         let mut overlay_cleared = false;
-        let anything = !self.overlay.cards.is_empty() || !self.overlay.toasts.is_empty() || !labels.is_empty() || notice.is_some() || (self.layout.monitors.len() > 1 && focus_rect.is_some());
+        let anything = prot.dimming_active || !self.overlay.cards.is_empty() || !self.overlay.toasts.is_empty() || !labels.is_empty() || notice.is_some() || (self.layout.monitors.len() > 1 && focus_rect.is_some());
         if self.overlay_dirty {
             self.overlay_dirty = false;
             self.overlay_changed_at = now;
             if anything {
                 let outline: Option<Rect> = if self.layout.monitors.len() > 1 { focus_rect } else { None };
-                let scene = Scene { cards: &self.overlay.cards, focus: self.overlay.focus.as_deref(), toasts: &self.overlay.toasts, capturing: &labels, notice: notice.as_ref(), outline };
+                // blank display: only the capture indicator (and the quiet dim marker) stay, nothing else burns in
+                let scene = if blank {
+                    Scene { cards: &[], focus: None, toasts: &[], capturing: &labels, notice: None, outline: None, dim_indicator: true }
+                } else {
+                    Scene { cards: &self.overlay.cards, focus: self.overlay.focus.as_deref(), toasts: &self.overlay.toasts, capturing: &labels, notice: notice.as_ref(), outline, dim_indicator: prot.dimming_active }
+                };
                 overlay = Some(overlay_render::render(&scene, self.eye.w, self.eye.h));
                 self.overlay_visible = true;
             } else if self.overlay_visible {
@@ -206,7 +256,7 @@ impl WorkState {
         if self.overlay_visible {
             let t = (now - self.started).as_secs_f64();
             let idle = (now - self.overlay_changed_at).as_secs_f64();
-            plan.overlay = Some(OverlayDraw { shift: self.burn.shift(t), disparity_px: self.layout.overlay_disparity_px, dim: self.burn.dim(idle) });
+            plan.overlay = Some(OverlayDraw { shift: self.burn.shift(t), disparity_px: self.layout.overlay_disparity_px, dim: self.burn.dim(idle) * if blank { 1.0 } else { prot.idle_factor } });
         }
         TickOut { uploads, plan, overlay, overlay_cleared }
     }
@@ -230,6 +280,19 @@ impl WorkState {
         v["notice"] = self.notice().map(|n| json!({"title": n.title, "body": n.body})).unwrap_or(Value::Null);
         v["monitors"] = json!(self.layout.monitors.iter().enumerate().map(|(i, m)| json!({"index": i, "source": m.source.to_string(), "scale": m.scale, "focused": i == self.focus})).collect::<Vec<_>>());
         v
+    }
+
+    /// Burn-in status for the daemon (`report_burn_in`).
+    pub fn burn_in_report(&self, now: Instant) -> Value {
+        let now_s = (now - self.started).as_secs_f64();
+        let cfg = self.protect.active_cfg();
+        let (state, factor) = self.protect.idle.factor(now_s, &cfg);
+        let (ox, oy) = crate::screen_burnin::orbit_shift(&cfg, now_s, 135.0);
+        json!({
+            "enabled": cfg.enabled, "mode": if self.protect.game { "game" } else { "work" },
+            "orbit_px": [ox, oy], "idle": state, "idle_factor": factor, "idle_s": self.protect.idle.idle_s(now_s),
+            "static_dimmed_pct": (self.protect.dimmed_share() * 100.0).round(), "focus_mode": self.protect.idle.focus_mode,
+        })
     }
 
     /// Seconds the overlay has been unchanged (drives idle dimming).
@@ -267,6 +330,111 @@ mod tests {
 
     fn card(id: &str, body: &str) -> Card {
         Card { id: id.into(), style: CardStyle::Card, title: "T".into(), body: body.into(), image_b64: None, ttl_ms: None, expires_at: None }
+    }
+
+    fn started_with_frame() -> (WorkState, FakeControl, Instant) {
+        let (mut s, c, now) = state();
+        s.set_layout(layout_with(Preset::Single, &[SourceSpec::Display(0)]));
+        s.tick(now);
+        c.push_frame(0, 640, 360, [60, 60, 60]);
+        let out = s.tick(now);
+        assert_eq!(out.plan.monitors.len(), 1, "the monitor is placed once a frame has arrived");
+        (s, c, now)
+    }
+
+    #[test]
+    fn the_monitors_orbit_and_the_overlay_marker_is_off_while_nothing_is_dimmed() {
+        let (mut s, _c, now) = started_with_frame();
+        let at = |s: &mut WorkState, secs: u64| s.tick(now + Duration::from_secs(secs));
+        let base = at(&mut s, 1).plan.monitors[0].placement.dest;
+        let cfg = crate::screen_burnin::ModeCfg::work();
+        for secs in [1u64, 100, 200, 300] {
+            let out = at(&mut s, secs);
+            let want = crate::screen_burnin::orbit_shift(&cfg, secs as f64, 135.0);
+            let first = crate::screen_burnin::orbit_shift(&cfg, 1.0, 135.0);
+            let d = out.plan.monitors[0].placement.dest;
+            assert_eq!((d.x - base.x, d.y - base.y), (want.0 - first.0, want.1 - first.1), "t={secs}");
+        }
+        assert!(at(&mut s, 2).plan.dim.is_none() && at(&mut s, 2).plan.dimmaps[0].is_none());
+    }
+
+    #[test]
+    fn a_static_picture_dims_in_stages_and_the_marker_appears() {
+        let (mut s, _c, now) = started_with_frame();
+        // no input for a long time, picture never changes (no further frames): static dimming first (10 min)
+        let a = s.tick(now + Duration::from_secs(300));
+        assert!(a.plan.dimmaps[0].is_none());
+        let b = s.tick(now + Duration::from_secs(700));
+        let map = b.plan.dimmaps[0].as_ref().expect("static dimming has started");
+        assert!(map.iter().all(|d| *d < 1.0 && *d >= 0.87), "first stage ~ midpoint: {}", map[0]);
+        let c2 = s.tick(now + Duration::from_secs(2500));
+        assert!(c2.plan.dimmaps[0].as_ref().unwrap().iter().all(|d| (*d - 0.75).abs() < 0.01), "WORK floor is 75%");
+        assert!(c2.overlay.is_some() || b.overlay.is_some(), "the quiet marker was drawn when dimming began");
+    }
+
+    #[test]
+    fn idle_needs_no_input_and_no_content_change_and_focus_mode_pauses_it() {
+        let (mut s, c, now) = started_with_frame();
+        let secs = |n: u64| now + Duration::from_secs(n);
+        assert!(s.tick(secs(500)).plan.dim.is_none());
+        let dimmed = s.tick(secs(615)).plan.dim.expect("dim after 10 min idle in WORK");
+        assert!(dimmed < 1.0 && dimmed > 0.3);
+        // input wakes it at once
+        s.activity(secs(616));
+        assert!(s.tick(secs(616)).plan.dim.is_none());
+        // 10 more minutes without input, but the picture changes a lot: still not idle
+        let mut t = 616;
+        for k in 0..20u8 {
+            t += 40;
+            c.push_frame(0, 640, 360, [k.wrapping_mul(37), 10, 200u8.wrapping_sub(k * 9)]);
+            s.tick(secs(t));
+        }
+        assert!(s.tick(secs(t)).plan.dim.is_none(), "content change keeps it awake");
+        // idle again, then focus mode pauses idle but not static dimming/orbit
+        let idle_at = t + 700;
+        assert!(s.tick(secs(idle_at)).plan.dim.is_some());
+        s.set_focus_mode(true);
+        let out = s.tick(secs(idle_at + 1));
+        assert!(out.plan.dim.is_none(), "focus mode: no idle dim");
+        s.set_focus_mode(false);
+        // blank after 30 minutes
+        let blank = s.tick(secs(idle_at + 2000));
+        assert_eq!(blank.plan.dim, Some(0.0));
+    }
+
+    #[test]
+    fn a_blank_display_keeps_only_the_capture_indicator() {
+        let (mut s, _c, now) = started_with_frame();
+        s.set_overlay(OverlaySnapshot { cards: vec![card("a", "hello")], toasts: vec![], focus: None });
+        let normal = s.tick(now + Duration::from_secs(1)).overlay.expect("overlay");
+        let card_px = |l: &Layer| (0..l.h).step_by(4).any(|y| (l.w / 2..l.w).any(|x| l.get(x, y)[3] > 0 && y > 64));
+        assert!(card_px(&normal), "the card is drawn normally");
+        let blank = s.tick(now + Duration::from_secs(1900));
+        assert_eq!(blank.plan.dim, Some(0.0));
+        let l = blank.overlay.expect("the overlay is re-rendered for the blank state");
+        assert!(!card_px(&l), "no card burns in while blank");
+        let indicator = (0..60).any(|y| (0..200).any(|x| l.get(x, y)[3] > 0));
+        assert!(indicator, "the CAPTURING indicator stays: capture continues even when the picture is blank");
+        // activity brings everything back
+        s.activity(now + Duration::from_secs(1901));
+        let back = s.tick(now + Duration::from_secs(1901));
+        assert!(back.plan.dim.is_none() && card_px(&back.overlay.expect("overlay re-rendered")));
+    }
+
+    #[test]
+    fn game_uses_its_own_stronger_values_and_off_disables_everything() {
+        let (mut s, _c, now) = started_with_frame();
+        s.set_game(true);
+        assert!(s.tick(now + Duration::from_secs(320)).plan.dim.is_some(), "GAME dims after 5 minutes");
+        s.set_game(false);
+        s.activity(now + Duration::from_secs(321));
+        assert!(s.tick(now + Duration::from_secs(322)).plan.dim.is_none());
+        s.protect.enabled = false;
+        let out = s.tick(now + Duration::from_secs(5000));
+        assert!(out.plan.dim.is_none() && out.plan.dimmaps[0].is_none());
+        let d = out.plan.monitors[0].placement.dest;
+        let d0 = s.tick(now + Duration::from_secs(5001)).plan.monitors[0].placement.dest;
+        assert_eq!((d.x, d.y), (d0.x, d0.y), "no orbit when off");
     }
 
     #[test]
@@ -420,6 +588,8 @@ mod tests {
     #[test]
     fn cards_flow_into_the_overlay_and_updates_are_immediate() {
         let (mut s, _c, now) = state();
+        // the fonts load once per process (slow in a debug build): do that before timing anything
+        let _warm = overlay_render::render(&Scene { cards: &[card("w", "warm up")], focus: None, toasts: &[], capturing: &[], notice: None, outline: None, dim_indicator: false }, 320, 200);
         s.set_overlay(OverlaySnapshot { cards: vec![card("a", "hello **world**")], toasts: vec![], focus: Some("a".into()) });
         let t0 = Instant::now();
         let out = s.tick(now);

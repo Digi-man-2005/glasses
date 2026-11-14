@@ -19,6 +19,7 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_string();
         if t.len() >= 32 {
+            tighten_permissions(path); // a token file that someone made world-readable is fixed, not trusted
             return Ok(t);
         }
     }
@@ -32,17 +33,17 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
-#[cfg(unix)]
-fn write_private(path: &Path, s: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(s.as_bytes())
+fn tighten_permissions(path: &Path) {
+    if !crate::private_file::is_owner_only(path).unwrap_or(false) {
+        warn!(path = %path.display(), "the API token file was accessible to others: restricting it to the current user");
+        if let Err(e) = crate::private_file::restrict_to_owner(path) {
+            warn!(path = %path.display(), "could not restrict the token file: {e}");
+        }
+    }
 }
 
-#[cfg(not(unix))]
 fn write_private(path: &Path, s: &str) -> std::io::Result<()> {
-    std::fs::write(path, s) // TODO(platform): restrict ACL on Windows
+    crate::private_file::write_private(path, s.as_bytes())
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -64,9 +65,13 @@ fn authorised(req: &Request, token: &str) -> Result<(), ErrorResponse> {
     if req.headers().contains_key("origin") {
         return Err(deny(StatusCode::FORBIDDEN, "browser origins are not allowed"));
     }
-    let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_string);
-    let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=").map(str::to_string)));
-    match bearer.or(query) {
+    // The token is never accepted in the URL (URLs end up in logs, history and referrers): a request that tries is
+    // refused outright, even if the token is also given correctly in the header.
+    if req.uri().query().map_or(false, |q| q.split('&').any(|kv| kv.split('=').next().map_or(false, |k| k.eq_ignore_ascii_case("token") || k.eq_ignore_ascii_case("access_token")))) {
+        return Err(deny(StatusCode::BAD_REQUEST, "the token must be sent in the Authorization header, never in the URL"));
+    }
+    let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    match bearer {
         Some(t) if ct_eq(t.as_bytes(), token.as_bytes()) => Ok(()),
         _ => Err(deny(StatusCode::UNAUTHORIZED, "missing or invalid token")),
     }
@@ -168,7 +173,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_world_readable_token_file_is_tightened_not_trusted() {
+        let dir = std::env::temp_dir().join(format!("glasses-tokperm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("token");
+        std::fs::write(&p, "a".repeat(64)).unwrap(); // default permissions: unix 0644 / Windows inherited ACL
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(!crate::private_file::is_owner_only(&p).unwrap(), "precondition: the fresh file is not private yet");
+        assert_eq!(load_or_create_token(&p).unwrap(), "a".repeat(64));
+        assert!(crate::private_file::is_owner_only(&p).unwrap(), "loading the token fixed its permissions/ACL");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn constant_time_compare() {
+        assert!(!ct_eq(b"abcd", b"abce") && !ct_eq(b"abcd", b"bbcd"), "a difference anywhere is a mismatch");
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
@@ -182,11 +206,7 @@ mod tests {
         let t1 = load_or_create_token(&p).unwrap();
         assert_eq!(t1.len(), 64);
         assert_eq!(load_or_create_token(&p).unwrap(), t1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert!(crate::private_file::is_owner_only(&p).unwrap(), "a new token file is owner-only (0600 / current-user ACL)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

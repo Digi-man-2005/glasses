@@ -322,11 +322,10 @@ async fn orientation_stream_is_opt_in_timestamped_and_latency_reports_show_in_st
 
 async fn ws_connect(addr: std::net::SocketAddr, token_query: Option<&str>, origin: bool) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::Error> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let url = match token_query {
-        Some(t) => format!("ws://{addr}/?token={t}"),
-        None => format!("ws://{addr}/"),
-    };
-    let mut req = url.into_client_request().unwrap();
+    let mut req = format!("ws://{addr}/").into_client_request().unwrap();
+    if let Some(t) = token_query {
+        req.headers_mut().insert("authorization", format!("Bearer {t}").parse().unwrap());
+    }
     if origin {
         req.headers_mut().insert("origin", "http://evil.example".parse().unwrap());
     }

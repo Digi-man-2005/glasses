@@ -5,7 +5,8 @@
 //! - macOS: CoreGraphics, `kCGConfigureForAppOnly` (reverts when the process exits).
 //! - Windows: `ChangeDisplaySettingsExW` with `CDS_FULLSCREEN` (temporary, reverts when the process
 //!   exits). **Compile-checked only; never run on Windows.**
-//! - Linux: not yet (M6).
+//! - Linux: EDID/sysfs identification + the session's own tool (xrandr, wlr-randr, kscreen-doctor); see `linux.rs`.
+//!   **Never run on a real Linux desktop.**
 
 use super::{DisplayBackend, DisplayError, DisplayInfo, DisplayMode};
 
@@ -18,7 +19,11 @@ pub fn platform_backend() -> Box<dyn DisplayBackend> {
     {
         Box::new(win::WindowsDisplay)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(super::linux::LinuxDisplay::detect())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Box::new(Unsupported)
     }
@@ -44,7 +49,7 @@ impl DisplayBackend for Unsupported {
         Err(DisplayError::NotFound(id.into()))
     }
     fn set_mode(&self, _: &str, _: &DisplayMode) -> Result<(), DisplayError> {
-        Err(DisplayError::Unsupported("display mode control is not available on this platform yet (Linux arrives in M6)".into()))
+        Err(DisplayError::Unsupported("display mode control is not available on this platform yet ".into()))
     }
 }
 

@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "flash_store.h"
 #include "imu_bno086.h"
+#include "temp_sensor.h"
 #include "gl_button.h"
 #include "gl_frame.h"
 #include "nvs_flash.h"
@@ -122,6 +123,7 @@ void app_main(void) {
     gl_stub_drivers(&drv);
     /* the real orientation sensor comes up in its own task (does not delay boot); no sensor = orientation off */
     imu_bno086_init(&drv.imu);
+    temp_sensor_init(&drv.temp);
     if (flash_store_init(&drv.store) != 0) ESP_LOGE(TAG, "no flash store: settings will not persist this boot");
     gl_dev_init(&g_dev, &drv, emit_event, NULL, app_now_ms());
 

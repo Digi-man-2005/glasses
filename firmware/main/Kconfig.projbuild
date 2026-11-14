@@ -1,0 +1,26 @@
+menu "Glasses board"
+    choice GL_MODULE
+        prompt "ESP32-S3 module variant"
+        default GL_MODULE_UNKNOWN
+        help
+            Decides which GPIOs the pin guard (main/pin_check.h) treats as reserved.
+        config GL_MODULE_UNKNOWN
+            bool "Unknown (most conservative: also reserve GPIO 33-37)"
+        config GL_MODULE_QUAD
+            bool "Quad flash, no or quad PSRAM (WROOM-1-N4 / N8 / N16, R2)"
+        config GL_MODULE_OCTAL
+            bool "Octal PSRAM (WROOM-1-N8R8 / N16R8 / R16V): GPIO 33-37 reserved"
+    endchoice
+    choice GL_BOARD
+        prompt "ESP32-S3-DevKitC-1 board revision"
+        default GL_BOARD_UNKNOWN
+        help
+            The on-board RGB LED is GPIO 48 on v1.0 and GPIO 38 on v1.1.
+        config GL_BOARD_UNKNOWN
+            bool "Unknown (most conservative: reserve both 38 and 48)"
+        config GL_BOARD_V10
+            bool "v1.0 (RGB LED on GPIO 48)"
+        config GL_BOARD_V11
+            bool "v1.1 (RGB LED on GPIO 38)"
+    endchoice
+endmenu

@@ -70,7 +70,8 @@ pub fn describe(offsets: &Value) -> String {
 }
 
 pub async fn connect(port: u16, token: &str) -> Result<Ws, String> {
-    let req = format!("ws://127.0.0.1:{port}/?token={token}").into_client_request().map_err(|e| e.to_string())?;
+    let mut req = format!("ws://127.0.0.1:{port}/").into_client_request().map_err(|e| e.to_string())?;
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().map_err(|_| "the token is not header-safe".to_string())?);
     tokio_tungstenite::connect_async(req).await.map(|(w, _)| w).map_err(|e| format!("cannot connect to glassesd on 127.0.0.1:{port}: {e}"))
 }
 

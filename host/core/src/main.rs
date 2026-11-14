@@ -8,10 +8,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
 
+const HELP: &str = "\
+glassesd [OPTIONS]            the glasses daemon (starts the device link, the API and the mode logic)
+
+  --config <file>             configuration file (default: <config dir>/glassesd.toml)
+  --list-displays             read-only: list displays and their modes, then exit
+  --restore-display           put a display mode back that a killed run left behind, then exit
+  --json-logs                 log as JSON
+  --use-real-config           allow a development build (run from target/) to use the real per-user config directory
+  --version, -V               print the version and exit (starts nothing)
+  --help, -h                  this text (starts nothing)
+
+Environment: GLASSES_CONFIG_DIR overrides the config directory (use a temporary one for development).
+A development build (run from a cargo target/ directory) refuses to start without GLASSES_CONFIG_DIR, a config_dir in
+the file, or --use-real-config, so it can never touch your real configuration by accident.";
+
+/// True when this executable sits in a cargo `target/debug` or `target/release` directory.
+fn is_dev_build() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let comps: Vec<_> = exe.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    comps.windows(2).any(|w| w[0] == "target" && (w[1] == "debug" || w[1] == "release")) || comps.windows(3).any(|w| w[0] == "target" && (w[2] == "debug" || w[2] == "release"))
+}
+
 #[tokio::main]
 async fn main() {
+    // before anything else: --version / --help must not start, read or write anything
+    if glasses_proto::early_exit("glassesd", HELP) {
+        return;
+    }
     let json_logs = std::env::args().any(|a| a == "--json-logs");
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let filter = glassesd::log_filter("info");
     if json_logs {
         tracing_subscriber::fmt().json().with_env_filter(filter).init();
     } else {
@@ -27,6 +53,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // a development build never starts on the real config directory unless explicitly asked
+    let read_only_flag = args.iter().any(|a| a == "--list-displays" || a == "--restore-display");
+    if !read_only_flag && is_dev_build() && cfg.config_dir.is_none() && std::env::var_os("GLASSES_CONFIG_DIR").is_none() && !args.iter().any(|a| a == "--use-real-config") {
+        eprintln!("glassesd: this is a development build (run from a cargo target/ directory) and would use your real config directory ({}).\nSet GLASSES_CONFIG_DIR to a temporary directory (or `config_dir` in the config file), or pass --use-real-config if you really mean it.", default_config_dir().display());
+        std::process::exit(2);
+    }
     // read-only: show what the OS reports, so you can see what the daemon would (not) touch
     if args.iter().any(|a| a == "--list-displays") {
         let b = glassesd::display::os::platform_backend();

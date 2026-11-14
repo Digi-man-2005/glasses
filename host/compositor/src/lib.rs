@@ -12,6 +12,7 @@ pub mod app;
 pub mod monitors;
 pub mod b64;
 pub mod burnin;
+pub mod screen_burnin;
 pub mod layer;
 pub mod imgdecode;
 pub mod markdown;

@@ -168,6 +168,7 @@ impl App {
         let backend: Box<dyn capture::CaptureBackend> = if opts.fake_capture { Box::new(capture::fake::FakeBackend::live().0) } else { capture::platform_backend(std::process::id()) };
         let now = Instant::now();
         let mut state = WorkState::new(eye, CaptureManager::new(backend, ExcludeCtx { own_pid: std::process::id(), glasses_displays: vec![] }), if opts.no_burn_in { BurnIn::off() } else { BurnIn::default() }, now);
+        state.protect.enabled = !opts.no_burn_in;
         state.set_fov(content.fov_h_deg);
         state.set_layout(content.layout.clone());
         let orient = crate::anchor::OrientCell::default();
@@ -241,6 +242,8 @@ impl App {
             let m = self.pick_monitor(el).ok_or("no display found")?;
             tracing::info!("full-screen on display {:?} ({}x{})", m.name(), m.size().width, m.size().height);
             // the display we draw on is the glasses' display: it must never be captured
+            let (p, sz) = (m.position(), m.size());
+            self.state.capture_mut().note_glasses_display(p.x, p.y, sz.width, sz.height);
             if let Some(id) = native_display_id(&m) {
                 tracing::info!(display_id = id, "this display is excluded from capture (feedback loop)");
                 self.state.capture_mut().exclude_ctx_mut().glasses_displays.push(id);
@@ -310,6 +313,9 @@ impl App {
                 self.state.set_layout(self.content.layout.clone());
                 self.state.set_focus(self.content.focus);
                 self.state.set_overlay(state.overlay);
+                self.state.set_burn_in(state.burn_in);
+                self.state.set_focus_mode(state.focus_mode);
+                self.state.set_game(self.content.renderer == RendererPath::Anchored);
                 self.images_dirty = true;
             }
             ClientEvent::Cmd(c) => self.apply(*c),
@@ -325,8 +331,12 @@ impl App {
         match c {
             CompositorCmd::Renderer { path } => {
                 self.content.renderer = path;
+                self.state.set_game(path == RendererPath::Anchored); // the anchored GAME view uses the GAME burn-in values
                 self.images_dirty = true;
             }
+            CompositorCmd::BurnIn(cfg) => self.state.set_burn_in(cfg),
+            CompositorCmd::FocusMode { on } => self.state.set_focus_mode(on),
+            CompositorCmd::Activity => self.state.activity(Instant::now()),
             CompositorCmd::Offsets { offsets, software } => {
                 self.content.offsets = offsets;
                 self.content.software_offsets = software;
@@ -558,6 +568,7 @@ impl App {
     // ─────────── input ───────────
 
     fn on_key(&mut self, el: &ActiveEventLoop, key: &winit::keyboard::Key) {
+        self.state.activity(Instant::now()); // a person is at the keyboard
         let calibrating = self.content.calibration.is_some();
         let Some(a) = key_action(key, self.mods.shift_key(), calibrating, self.content.pattern.is_some()) else { return };
         let call = |c: &Option<ClientHandle>, m: &str, p: serde_json::Value| {
@@ -742,6 +753,9 @@ impl App {
         if self.last_capture_report.elapsed() >= Duration::from_secs(2) {
             self.last_capture_report = Instant::now();
             self.report_capture();
+            if let Some(c) = &self.client {
+                c.call("report_burn_in", self.state.burn_in_report(Instant::now()));
+            }
         }
         if preview && self.last_title.elapsed() >= Duration::from_millis(500) {
             self.last_title = Instant::now();

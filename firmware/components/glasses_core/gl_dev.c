@@ -169,8 +169,10 @@ static void release_host(gl_dev_t *d) {
     d->drv.bridge.set_video_format(d->drv.bridge.ctx, GL_VF_AUTO);
     if (d->imu_enabled) d->drv.imu.enable(d->drv.imu.ctx, false, 0);
     d->imu_enabled = false;
-    d->panel_on = true;
-    d->drv.panel.set_power(d->drv.panel.ctx, true);
+    if (!d->thermal_shutdown) {
+        d->panel_on = true;
+        d->drv.panel.set_power(d->drv.panel.ctx, true);
+    }
     push_dimming(d);
 }
 
@@ -196,6 +198,7 @@ static void apply_local(gl_dev_t *d, uint8_t action) {
         break;
     }
     case GL_ACT_SLEEP_WAKE:
+        if (d->thermal_shutdown) break; /* too hot: the panel stays off whatever the user asks */
         d->panel_on = !d->panel_on;
         d->drv.panel.set_power(d->drv.panel.ctx, d->panel_on);
         break;
@@ -473,9 +476,54 @@ void gl_dev_tick(gl_dev_t *d, uint32_t now) {
         int16_t t;
         if (d->drv.temp.read_temp_x10(d->drv.temp.ctx, &t) == 0) d->temp_x10 = t;
     }
-    bool over = d->temp_x10 != GL_TEMP_UNAVAILABLE && d->temp_x10 > d->thermal_limit_x10;
+    bool valid = d->temp_x10 != GL_TEMP_UNAVAILABLE;
+    bool over = valid && d->temp_x10 > d->thermal_limit_x10;
     bool due = !d->thermal_stepped || (now - d->last_thermal_step) >= d->thermal_step_ms;
     uint8_t p[5], *q = p;
+    /* hard stop: far over the limit the panel goes off, and stays off until it has really cooled */
+    if (!d->thermal_shutdown && valid && d->temp_x10 > d->thermal_limit_x10 + GL_THERMAL_SHUTDOWN_DELTA_X10) {
+        d->thermal_shutdown = true;
+        d->thermal_recovering = false;
+        d->cap_permille = MIN_CAP;
+        d->panel_on = false;
+        d->drv.panel.set_power(d->drv.panel.ctx, false);
+        w16(&q, (uint16_t)d->temp_x10);
+        *q++ = GL_TH_SHUTDOWN;
+        w16(&q, d->cap_permille);
+        d->emit(d->emit_ctx, GL_EV_THERMAL, p, sizeof p);
+        return;
+    }
+    if (d->thermal_shutdown) {
+        if (valid && d->temp_x10 <= d->thermal_limit_x10 - GL_THERMAL_RESUME_DELTA_X10) {
+            d->thermal_shutdown = false;
+            d->thermal_recovering = true; /* never straight back to full brightness */
+            d->thermal_stepped = true;
+            d->last_thermal_step = now;
+            d->cap_permille = MIN_CAP;
+            d->panel_on = true;
+            d->drv.panel.set_power(d->drv.panel.ctx, true);
+            push_brightness(d);
+            w16(&q, (uint16_t)d->temp_x10);
+            *q++ = GL_TH_CRITICAL;
+            w16(&q, d->cap_permille);
+            d->emit(d->emit_ctx, GL_EV_THERMAL, p, sizeof p);
+        }
+        return;
+    }
+    if (d->thermal_recovering && !over && d->temp_x10 <= d->thermal_limit_x10 - d->thermal_hysteresis_x10) {
+        if (!due) return;
+        int c = (int)d->cap_permille + BRIGHTNESS_STEP;
+        d->cap_permille = (uint16_t)(c > 1000 ? 1000 : c);
+        d->last_thermal_step = now;
+        push_brightness(d);
+        w16(&q, (uint16_t)d->temp_x10);
+        if (d->cap_permille >= 1000) { *q++ = GL_TH_CLEAR; d->thermal_recovering = false; d->thermal_stepped = false; }
+        else *q++ = d->cap_permille <= 300 ? GL_TH_CRITICAL : GL_TH_REDUCED;
+        w16(&q, d->cap_permille);
+        d->emit(d->emit_ctx, GL_EV_THERMAL, p, sizeof p);
+        return;
+    }
+    if (d->thermal_recovering && over) d->thermal_recovering = false; /* heating up again: the normal rules apply */
     if (over && due && d->cap_permille > MIN_CAP) {
         int c = (int)d->cap_permille - BRIGHTNESS_STEP;
         d->cap_permille = (uint16_t)(c < MIN_CAP ? MIN_CAP : c);
@@ -558,6 +606,7 @@ void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *re
         break;
     case GL_MSG_SET_PANEL_POWER:
         LEN(1);
+        if (d->thermal_shutdown && a[0]) { st = GL_ST_THERMAL; break; }
         d->panel_on = a[0] != 0;
         if (d->drv.panel.set_power(d->drv.panel.ctx, d->panel_on) != 0) st = GL_ST_HW;
         break;

@@ -51,7 +51,11 @@ All pins live in `firmware/main/board_config.h`. Defaults for the ESP32-S3-DevKi
 | BNO086 GND | GND | |
 
 Notes:
-* The pins avoid the strapping pins (0, 3, 45, 46), the USB pins (19, 20) and flash/PSRAM pins (26-37).
+* The pins avoid GPIO 19/20 (native USB), 26-32 (flash), 33-37 (octal PSRAM on R8 modules), the strapping pins
+  0/3/45/46, 43/44 (UART0 console) and the RGB LED (GPIO 48 on board v1.0, 38 on v1.1). **The build enforces this**:
+  `main/pin_check.h` fails compilation if a configured pin is invalid, reserved or used twice. Set your exact module
+  variant and board revision in `idf.py menuconfig` -> "Glasses board"; until you do, the strictest assumptions apply
+  (which the defaults satisfy).
 * SPI mode 3 at 3 MHz. If your breakout has solder jumpers for the interface (some Adafruit boards), set
   them to SPI *before* powering.
 * If you move a pin, change it only in `board_config.h` and rebuild.
@@ -81,7 +85,7 @@ glasses: ready: GL-XXXXXXXX (STANDALONE until a host claims)
 
 ```sh
 system_profiler SPUSBDataType | grep -B2 -A6 "303A\|glasses"     # the device is there
-cd ~/glasses && cargo run --release -p glassesd     # reads ~/Library/Application Support/glasses/glassesd.toml; leave device.sim_addr unset
+cd ~/glasses && cargo run --release -p glassesd -- --use-real-config    # a cargo-built daemon needs this flag to use ~/Library/Application Support/glasses; leave device.sim_addr unset
 glassesctl status        # connected true, serial GL-..., device.firmware 0.1.0
 ```
 

@@ -36,3 +36,5 @@ venv/
 *.egg-info/
 .pytest_cache/
 sdk/python/build/
+dist/
+packaging/windows/glasses.ico

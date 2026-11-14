@@ -557,6 +557,51 @@ static void test_ring_events(void) {
     CHECK(nev == 0);
 }
 
+static void test_thermal_shutdown(void) {
+    fresh(); dev.thermal_step_ms = 100; dev.drv.temp.read_temp_x10 = NULL; nev = 0;
+    /* hot but below the hard limit: the normal stepping, no shutdown */
+    dev.temp_x10 = 540;
+    gl_dev_tick(&dev, 1000);
+    CHECK(dev.panel_on && !dev.thermal_shutdown && dev.cap_permille == 900 && nev == 1 && evs[0].p[2] == GL_TH_REDUCED);
+    /* above limit + 10 C: the panel goes off, once, at minimum brightness */
+    nev = 0; dev.temp_x10 = 551;
+    gl_dev_tick(&dev, 1100);
+    CHECK(dev.thermal_shutdown && !dev.panel_on && dev.cap_permille == 200 && nev == 1 && evs[0].p[2] == GL_TH_SHUTDOWN);
+    gl_dev_tick(&dev, 1200);
+    CHECK(nev == 1); /* reported once */
+    /* the user cannot switch it on: request refused, sleep/wake ignored, a host release does not wake it */
+    CHECK(req8(1300, GL_MSG_SET_PANEL_POWER, 1) == GL_ST_THERMAL && !dev.panel_on);
+    CHECK(req8(1300, GL_MSG_SET_PANEL_POWER, 0) == GL_ST_OK);
+    gl_dev_ring_input(&dev, 1300, GL_RING_LONG);
+    CHECK(!dev.panel_on);
+    claim(1400); req16(1400, GL_MSG_HOST_CLAIM, 0);
+    CHECK(!dev.panel_on && dev.thermal_shutdown);
+    /* cooling to just under the limit is not enough: it must be 5 C below */
+    nev = 0; dev.temp_x10 = 410;
+    gl_dev_tick(&dev, 2000);
+    CHECK(dev.thermal_shutdown && nev == 0);
+    dev.temp_x10 = 400;
+    gl_dev_tick(&dev, 2100);
+    CHECK(!dev.thermal_shutdown && dev.panel_on && dev.cap_permille == 200 && nev == 1 && evs[0].p[2] == GL_TH_CRITICAL);
+    /* then back up in steps, never straight to full; Clear only at the top */
+    uint32_t t = 2100; int steps = 0;
+    nev = 0;
+    while (dev.cap_permille < 1000 && t < 20000) { t += 100; gl_dev_tick(&dev, t); steps++; }
+    CHECK(dev.cap_permille == 1000 && steps == 8 && nev == 8 && evs[7].p[2] == GL_TH_CLEAR && !dev.thermal_recovering);
+    for (int i = 0; i < 7; i++) CHECK(evs[i].p[2] != GL_TH_CLEAR);
+    /* heating up again during recovery ends the recovery and the normal rules apply */
+    fresh(); dev.thermal_step_ms = 100; dev.drv.temp.read_temp_x10 = NULL;
+    dev.temp_x10 = 560; gl_dev_tick(&dev, 1000);
+    dev.temp_x10 = 390; gl_dev_tick(&dev, 1100); gl_dev_tick(&dev, 1200);
+    CHECK(dev.thermal_recovering && dev.cap_permille == 300);
+    dev.temp_x10 = 460; gl_dev_tick(&dev, 1300);
+    CHECK(!dev.thermal_recovering && dev.cap_permille == 200);
+    /* an unreadable sensor never triggers a shutdown */
+    fresh(); dev.drv.temp.read_temp_x10 = NULL; dev.temp_x10 = GL_TEMP_UNAVAILABLE; nev = 0;
+    gl_dev_tick(&dev, 5000);
+    CHECK(!dev.thermal_shutdown && dev.panel_on && nev == 0);
+}
+
 static void test_imu_rate(void) {
     /* the anchor's 8 ms head-motion budget needs >= 200 Hz: default 400, never below 200, never above 400 */
     uint8_t b[3];
@@ -588,6 +633,7 @@ int main(void) {
     test_calibration_persistence();
     test_imu_rate();
     test_handover();
+    test_thermal_shutdown();
     test_boot();
     test_ring_events();
     printf("%d checks, %d failures\n", checks, failures);

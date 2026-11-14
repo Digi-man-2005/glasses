@@ -13,6 +13,31 @@ start_mode = "work"              # "off" | "work"
 # allow_display_ids = []         # extra display ids it may change; the built-in display never is
 # guard_path = "/path/to/glassesd-guard"   # restore guard; default: next to glassesd
 
+[burn_in.work]
+# Burn-in protection for the virtual monitors. WORK is gentle so a trading desk is not disrupted.
+# enabled = true
+# orbit_radius_px = 3            # whole-frame pixel orbit (same in both eyes, 1:1 text stays exact)
+# orbit_step_s = 90
+# static_dim = true              # blocks of the picture unchanged for a long time fade
+# static_after_s = 600           # first fade starts after 10 min (second stage after 30 min)
+# static_floor = 0.75            # lowest brightness static regions reach (never below 0.4)
+# idle_dim_after_s = 600         # idle = no input AND no meaningful content change
+# idle_dim_to = 0.40
+# idle_blank_after_s = 1800
+# fade_s = 8
+# content_fraction = 0.02        # share of the picture that must change to count as "content changed"
+[burn_in.game]
+# static_floor = 0.60
+# idle_dim_after_s = 300
+# idle_blank_after_s = 900
+
+[thermal]
+# enabled = true                 # false: report only, never cap anything
+# reduced_refresh_cap_hz = 90    # GAME refresh ceiling while the firmware has reduced brightness
+# critical_refresh_cap_hz = 60   # ... at critical / while the display is off
+# poll_s = 5
+# limit_c = 45.0                 # must match the firmware limit
+
 [modes.game]
 dimming = 800
 refresh_hz = 90

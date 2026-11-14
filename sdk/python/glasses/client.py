@@ -85,9 +85,17 @@ class GlassesClient:
 
     async def connect(self) -> "GlassesClient":
         token = self._load_token()
-        uri = f"ws://127.0.0.1:{self.port}/?token={token}"
+        uri = f"ws://127.0.0.1:{self.port}/"
+        headers = {"Authorization": f"Bearer {token}"}  # never in the URL
+        async def _open():
+            # the header argument is called additional_headers in websockets >= 14 and extra_headers before
+            try:
+                return await websockets.connect(uri, additional_headers=headers, max_size=8 * 1024 * 1024)
+            except TypeError:
+                return await websockets.connect(uri, extra_headers=headers, max_size=8 * 1024 * 1024)
+
         try:
-            self._ws = await asyncio.wait_for(websockets.connect(uri, max_size=8 * 1024 * 1024), self.timeout)
+            self._ws = await asyncio.wait_for(_open(), self.timeout)
         except (OSError, asyncio.TimeoutError) as e:
             raise ConnectionFailed(f"cannot connect to glassesd on 127.0.0.1:{self.port}: {e}") from e
         except Exception as e:  # websockets.InvalidStatus / InvalidHandshake across versions

@@ -29,7 +29,7 @@ fn fs_exact(i: VOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(i32(i.pos.x), i32(i.pos.y)) - vec2<i32>(i32(u.rect.x), i32(u.rect.y)) + u.src_off;
     let dims = vec2<i32>(textureDimensions(src));
     let q = clamp(p, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
-    return vec4<f32>(textureLoad(src, q, 0).rgb, 1.0);
+    return vec4<f32>(textureLoad(src, q, 0).rgb * u.dim, 1.0);
 }
 
 // premultiplied-alpha overlay, shifted, dimmed; blended with (One, OneMinusSrcAlpha)

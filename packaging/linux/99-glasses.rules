@@ -1,0 +1,5 @@
+# Let the logged-in user talk to the glasses' control device (USB CDC) and orientation HID report without root.
+# VID/PID are the firmware's placeholders (TODO(vid-pid)): change both here and in the firmware when they are allocated.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", TAG+="uaccess", SYMLINK+="glasses"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4001", TAG+="uaccess"

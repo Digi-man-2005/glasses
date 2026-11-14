@@ -63,7 +63,11 @@ fn write_png(path: &PathBuf, img: &Image) -> Result<(), String> {
 }
 
 fn main() {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into())).init();
+    // --version / --help first: no logging, no GPU, no window, no daemon connection, no files
+    if glasses_proto::early_exit("glasses-compositor", HELP) {
+        return;
+    }
+    tracing_subscriber::fmt().with_env_filter(glassesd::log_filter("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("optics-gen-test") {
         let Some(out) = args.get(1) else { return eprintln!("usage: glasses-compositor optics-gen-test <out.toml> [strength]") };
@@ -128,7 +132,7 @@ fn main() {
             "--demo-cards" => demo_cards = true,
             "--denied" => denied = true,
             "--twod" => twod = true,
-            "-h" | "--help" => return print!("{HELP}"),
+            "-h" | "--help" => return, // handled before startup
             other => { eprintln!("unknown option {other}\n\n{HELP}"); std::process::exit(2) }
         }
     }

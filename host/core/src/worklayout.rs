@@ -298,7 +298,9 @@ impl LayoutStore {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(l).expect("serialisable")).map_err(|e| e.to_string())?;
+        // the layout contains window titles (what you are looking at): owner-only, like the token
+        let bytes = serde_json::to_vec_pretty(l).expect("serialisable");
+        crate::private_file::write_private(&tmp, &bytes).map_err(|e| e.to_string())?;
         std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
     }
 }
@@ -437,6 +439,11 @@ mod tests {
         l.monitors[1].pan_x = -40;
         s.save(&l).unwrap();
         assert_eq!(s.load().unwrap(), Some(l));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(s.path()).unwrap().permissions().mode() & 0o777, 0o600, "window titles are private");
+        }
         std::fs::write(s.path(), "{broken").unwrap();
         assert!(s.load().is_err(), "a corrupt file is reported, not ignored");
         std::fs::write(s.path(), r#"{"monitors":[],"overlay_disparity_px":2}"#).unwrap();

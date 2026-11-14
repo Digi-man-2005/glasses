@@ -38,9 +38,18 @@ static const ble_uuid128_t chr_hid_learn = SETTINGS_UUID(0x0B);
 
 #define ATT_ERR_HOST_OWNS 0x80
 
+/* Every access needs an ENCRYPTED and BONDED link (LE Secure Connections, Just Works + bond): a connection that merely
+ * connected, or paired without bonding, can read and write nothing. (Just Works is unauthenticated, so the flag
+ * BLE_GATT_CHR_F_*_AUTHEN would refuse everyone: the bond + the pairing window are the access control.) */
+static bool link_ok(uint16_t conn) {
+    struct ble_gap_conn_desc d;
+    return ble_gap_conn_find(conn, &d) == 0 && d.sec_state.encrypted && d.sec_state.bonded;
+}
+
 /* arg = which message to use for the write (GL_MSG_SET_*), value size 1 or 2 bytes */
 static int setting_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
-    (void)ch; (void)ah;
+    (void)ah;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     uint16_t msg = (uint16_t)(uintptr_t)arg;
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         gl_lock();
@@ -72,7 +81,8 @@ static int setting_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt 
 
 /* ring link controls: they go through the same request handler the USB host uses */
 static int ring_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
-    (void)ch; (void)ah;
+    (void)ah;
+    if (!link_ok(ch)) return BLE_ATT_ERR_INSUFFICIENT_ENC;
     uint16_t msg = (uint16_t)(uintptr_t)arg;
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         uint8_t resp[GL_MAX_PAYLOAD];
@@ -97,7 +107,7 @@ static int ring_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ct
     return resp[0] == GL_ST_OK ? 0 : (resp[0] == GL_ST_BAD_LENGTH ? BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN : BLE_ATT_ERR_UNLIKELY);
 }
 
-#define RW (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
+#define RW (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
 #define WO (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
 static const struct ble_gatt_svc_def gatt_svcs[] = {
     {.type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -171,7 +181,8 @@ static void poll_cb(struct ble_npl_event *ev) {
 }
 
 static void on_sync(void) {
-    ble_hs_id_infer_auto(0, &s_own_addr_type);
+    /* privacy=1: resolvable private own address (S3/C3 use controller-based privacy; the bonded IRK goes into the resolving list) */
+    ble_hs_id_infer_auto(1, &s_own_addr_type);
     advertise();
     ble_central_start();
     ble_npl_callout_init(&s_poll, nimble_port_get_dflt_eventq(), poll_cb, NULL);

@@ -56,7 +56,7 @@ fn rig(c: &GpuContext, src: &Image) -> Rig {
 
 fn plan(dest: Rect, anchor: Option<AnchorParams>, overlay: Option<OverlayDraw>, src: &Image) -> WorkPlan {
     let p = Placement { dest, crop: Rect { x: 0, y: 0, w: src.w, h: src.h }, mapping: if (dest.w, dest.h) == (src.w, src.h) { Mapping::OneToOne } else { Mapping::Scaled } };
-    WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay, anchor }
+    WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay, anchor, ..Default::default() }
 }
 
 fn left_eye(g: &mut Rig, plan: &WorkPlan) -> Image {
@@ -182,7 +182,7 @@ fn outside_the_screen_is_black_and_a_far_turn_shows_nothing() {
 
 fn overlay() -> Layer {
     let n = Notice { title: "Anchor".into(), body: "Anchor adds ~20 ms input lag".into() };
-    overlay_render::render(&Scene { cards: &[], focus: None, toasts: &[], capturing: &["display:0".to_string()], notice: Some(&n), outline: None }, EYE.w, EYE.h)
+    overlay_render::render(&Scene { cards: &[], focus: None, toasts: &[], capturing: &["display:0".to_string()], notice: Some(&n), outline: None, dim_indicator: false }, EYE.w, EYE.h)
 }
 
 #[test]

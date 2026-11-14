@@ -70,7 +70,8 @@ async fn run(port: u16, token_file: PathBuf, mut rx: mpsc::UnboundedReceiver<(St
                 continue;
             }
         };
-        let req = format!("ws://127.0.0.1:{port}/?token={token}").into_client_request().expect("valid url");
+        let mut req = format!("ws://127.0.0.1:{port}/").into_client_request().expect("valid url");
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().expect("token is header-safe"));
         let ws = match tokio_tungstenite::connect_async(req).await {
             Ok((ws, _)) => ws,
             Err(e) => {

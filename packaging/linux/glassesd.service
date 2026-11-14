@@ -1,0 +1,11 @@
+[Unit]
+Description=Glasses daemon (glassesd)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/opt/glasses/bin/glassesd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
