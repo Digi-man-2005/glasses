@@ -44,6 +44,20 @@ Note on text: the pattern text is rasterised without hinting (`fontdue`), so the
 the soft case; the 1-bit line shows what the panel can do at its best. Real WORK-mode text sharpness
 comes from the OS capture (M3).
 
+## Screenshots
+
+Headless renders from the same renderer (`--screenshot`), not captures of a window. Left eye on the
+left half, right eye on the right half.
+
+| | |
+|---|---|
+| ![crosshair](images/pattern-crosshair.png) | `crosshair` (3840x1080, two 1920x1080 eyes) |
+| ![text](images/pattern-text.png) | `text` sharpness chart, 9-16 px |
+| ![calibration](images/calibration-view.png) | calibration view: moving eye in yellow, offsets and vertical error |
+| ![vertical](images/calibration-vertical-check.png) | dedicated vertical-alignment check |
+| ![identity](images/optics-identity.png) | optics identity (default) |
+| ![warp](images/optics-test-warp.png) | optics TEST warp: barrel distortion and colour fringing (not lens data) |
+
 ## Per-eye offsets
 
 `glassesctl offset left 3 -2` / `offset right 1 4` / `offset all lx ly rx ry` (add `--no-save` to
