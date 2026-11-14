@@ -2,8 +2,10 @@
 """Draw the app icon (two lenses on a dark rounded square) as a 1024x1024 PNG, no dependencies. Usage: make-icon.py out.png"""
 import struct, sys, zlib
 
-N = 1024
-def inside_round(x, y, r=180):
+N = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+K = N / 1024.0
+def inside_round(x, y, r=None):
+    r = int(180 * K) if r is None else r
     cx = min(max(x, r), N - 1 - r); cy = min(max(y, r), N - 1 - r)
     return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
 
@@ -14,11 +16,11 @@ for y in range(N):
         if not inside_round(x, y):
             row += b"\x00\x00\x00\x00"; continue
         px = (18, 22, 34, 255)
-        for cx in (330, 694):
-            d2 = (x - cx) ** 2 + (y - 520) ** 2
-            if d2 <= 190 ** 2:
-                px = (90, 200, 235, 255) if d2 >= 150 ** 2 else (30, 60, 90, 255)
-        if 480 <= x <= 544 and 500 <= y <= 540:   # bridge
+        for cx in (330 * K, 694 * K):
+            d2 = (x - cx) ** 2 + (y - 520 * K) ** 2
+            if d2 <= (190 * K) ** 2:
+                px = (90, 200, 235, 255) if d2 >= (150 * K) ** 2 else (30, 60, 90, 255)
+        if 480 * K <= x <= 544 * K and 500 * K <= y <= 540 * K:   # bridge
             px = (90, 200, 235, 255)
         row += bytes(px)
     rows.append(bytes(row))
