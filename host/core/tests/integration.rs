@@ -241,6 +241,80 @@ async fn anchor_only_in_game_and_streams_orientation() {
     let _ = std::fs::remove_dir_all(&r.dir);
 }
 
+#[tokio::test]
+async fn anchor_notice_states_the_content_lag_and_uses_the_measured_value() {
+    let r = rig("anchor-notice", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_mode(Mode::Game).await.unwrap();
+    // no measurement yet: the documented default
+    let note = r.d.set_anchor(true).await.unwrap().unwrap();
+    assert_eq!(note, "Anchor adds ~20 ms input lag");
+    let st = r.d.status().await;
+    assert!(st["overlay"]["toasts"].as_u64().unwrap() >= 1, "the note is shown to the user: {st}");
+    assert_eq!(st["anchor_latency"]["on"], true);
+    r.d.set_anchor(false).await.unwrap();
+    // with a measured capture latency the note uses it
+    r.d.report_capture(json!({"latency": {"capture_to_present_ms": {"avg": 33.0, "p50": 32.6, "p99": 40.0, "max": 41.0}}}));
+    assert_eq!(r.d.set_anchor(true).await.unwrap().unwrap(), "Anchor adds ~33 ms input lag");
+    assert_eq!(r.d.set_anchor(false).await.unwrap(), None);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn orientation_stream_is_opt_in_timestamped_and_latency_reports_show_in_status() {
+    let r = rig("anchor-stream", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_mode(Mode::Game).await.unwrap();
+    let token = "t".repeat(40);
+    let addr = api::serve(r.d.clone(), 0, token.clone()).await.unwrap();
+    let mut sub = ws_connect(addr, Some(&token), false).await.unwrap();
+    let mut other = ws_connect(addr, Some(&token), false).await.unwrap();
+    assert_eq!(rpc(&mut sub, 1, "subscribe_orientation", json!({})).await["result"]["subscribed"], true);
+    r.d.set_anchor(true).await.unwrap();
+
+    let mut got = vec![];
+    let t = Instant::now();
+    while got.len() < 20 && t.elapsed() < Duration::from_secs(5) {
+        let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(500), sub.next()).await else { continue };
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if v["method"] == "orientation" {
+            got.push(v["params"].clone());
+        }
+    }
+    assert!(got.len() >= 20, "only {} orientation samples", got.len());
+    let now_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+    for g in &got {
+        assert_eq!(g["q"].as_array().unwrap().len(), 4);
+        let t_us = g["t_us"].as_u64().unwrap();
+        assert!(now_us.saturating_sub(t_us) < 6_000_000, "timestamp is a recent Unix time in microseconds");
+    }
+    assert!(got.windows(2).all(|w| w[1]["t_us"].as_u64() >= w[0]["t_us"].as_u64()), "monotonic timestamps");
+    let norm: f64 = got[0]["q"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap().powi(2)).sum();
+    assert!((norm - 1.0).abs() < 0.01, "unit quaternion");
+
+    // a connection that did not subscribe never gets the high-rate stream
+    let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let Some(Ok(m)) = other.next().await else { return false };
+            if m.to_text().map(|t| t.contains("\"orientation\"")).unwrap_or(false) {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "unsubscribed connection received orientation");
+
+    // the compositor's measurements appear in status with the budget verdict
+    assert_eq!(r.d.status().await["anchor_latency"]["report"], Value::Null);
+    r.d.report_anchor(json!({"head_motion_ms": {"p50": 3.1, "p95": 6.2, "max": 7.9, "n": 600}}));
+    let a = r.d.status().await["anchor_latency"].clone();
+    assert_eq!(a["report"]["head_motion_budget_ms"], 8.0);
+    assert_eq!(a["report"]["head_motion_within_budget"], true);
+    r.d.report_anchor(json!({"head_motion_ms": {"p50": 5.0, "p95": 9.5, "max": 12.0, "n": 600}}));
+    assert_eq!(r.d.status().await["anchor_latency"]["report"]["head_motion_within_budget"], false);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
 // ───────────── API over a real WebSocket ─────────────
 
 async fn ws_connect(addr: std::net::SocketAddr, token_query: Option<&str>, origin: bool) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::Error> {

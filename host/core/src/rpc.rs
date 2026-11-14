@@ -233,9 +233,14 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
             Ok(json!({}))
         }
         "set_anchor" => {
-            d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
+            let note = d.set_anchor(p::<AnchorP>(params)?.enabled).await?;
+            Ok(json!({"notice": note}))
+        }
+        "report_anchor" => {
+            d.report_anchor(params);
             Ok(json!({}))
         }
+        "subscribe_orientation" => Ok(json!({"subscribed": true})), // handled by the connection (api.rs)
         "inject_input" => {
             d.inject(InputEvent { kind: p::<InjectP>(params)?.kind, source: Source::Api });
             Ok(json!({}))

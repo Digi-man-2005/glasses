@@ -52,9 +52,9 @@ on (never captured). So the game must draw somewhere else, and the compositor ca
   started, so frame-start jitter does not become head-motion latency.
 * **Short prediction:** rotate the sample forward by the angular velocity (from the last two samples)
   times the time until scan-out: time to the next vsync plus a configured display scan-out allowance
-  (`anchor.scanout_ms`, default 4 ms, a guess to tune on real glasses). Capped at 16 ms and at 5
+  (compositor flag `--anchor-scanout-ms`, default 4 ms, a guess to tune on real glasses). Capped at 16 ms and at 5
   degrees total, and skipped if the sample is older than 30 ms, so noise cannot throw the picture.
-  Prediction is on by default and `anchor.predict = false` turns it off for A/B comparison.
+  Prediction is on by default and `--anchor-no-predict` turns it off for A/B comparison.
 * Reprojection itself is a per-pixel ray -> plane intersection (handles yaw, pitch and roll, and
   perspective); both eyes use the same orientation (the virtual screen is far, no disparity).
 
@@ -63,6 +63,24 @@ on (never captured). So the game must draw somewhere else, and the compositor ca
 2. Compositor: `anchor` module (pure math, prediction, stats), GPU reprojection pass, last-moment
    sampling, latency reporting.
 3. Overlay (cards, the CAPTURING indicator) stays head-locked on top of the anchored screen.
+
+## Measured (this Mac, release build, simulator IMU at 200 Hz, fake capture; hardware excluded)
+| | p50 | p95 | max |
+|---|---|---|---|
+| head-motion (daemon receives sample -> frame handed to display) | 3.7 ms | 6.2 ms | 7.2 ms (budget < 8 ms: met) |
+| of which daemon -> compositor hop | 0.07 ms | 0.12 ms | 0.2 ms |
+| sample spacing at 200 Hz | 4.7 ms | 5.9 ms | 6.0 ms |
+| content (captured frame in compositor -> handed to display) | 13.5 ms | - | 32 ms |
+
+Head-motion latency is dominated by waiting for the next sample: with a 100 Hz-effective sensor
+the same pipeline measured p95 10.2 ms (over budget), so **the 8 ms budget needs a sensor stream of
+about 200 Hz or faster and evenly spaced**. The pipeline itself adds under 1 ms. Content latency
+excludes the OS's own capture delivery, so the real figure is higher than the compositor measures;
+the "~N ms" notice uses the compositor figure (20 ms until measured). Real sensor rate, capture of
+a real game and panel scan-out are NOT measured here.
+
+How to try it: `glassesctl source 0 display:N` (the display or window the game is on),
+`glassesctl mode game`, `glassesctl anchor on`, `glassesctl status` (see `anchor_latency`).
 
 ## Tests
 * Pure math: quaternion -> rotation, prediction, clamping, stale-sample rule.

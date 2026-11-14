@@ -30,23 +30,46 @@ pub struct Sample {
 }
 
 /// The newest two orientation samples. Written by the network thread, read at draw time.
-#[derive(Clone, Default)]
-pub struct OrientCell(Arc<Mutex<(Option<Sample>, Option<Sample>)>>);
+/// Also measures the transport (daemon receive -> this process) and the sample spacing.
+#[derive(Clone)]
+pub struct OrientCell(Arc<Mutex<CellInner>>);
+
+struct CellInner {
+    samples: (Option<Sample>, Option<Sample>),
+    transport: Lat,
+    interval: Lat,
+}
+
+impl Default for OrientCell {
+    fn default() -> Self {
+        OrientCell(Arc::new(Mutex::new(CellInner { samples: (None, None), transport: Lat::new(600), interval: Lat::new(600) })))
+    }
+}
 
 impl OrientCell {
     pub fn push(&self, q: Quat, t_us: u64) {
         let mut g = self.0.lock().unwrap();
-        g.1 = g.0;
-        g.0 = Some(Sample { q, t_us, seen: Instant::now() });
+        g.transport.record(now_unix_us().saturating_sub(t_us) as f32 / 1000.0);
+        if let Some(prev) = g.samples.0 {
+            g.interval.record(t_us.saturating_sub(prev.t_us) as f32 / 1000.0);
+        }
+        g.samples.1 = g.samples.0;
+        g.samples.0 = Some(Sample { q, t_us, seen: Instant::now() });
     }
 
     /// (newest, the one before it)
     pub fn latest(&self) -> (Option<Sample>, Option<Sample>) {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().samples
     }
 
     pub fn clear(&self) {
-        *self.0.lock().unwrap() = (None, None);
+        self.0.lock().unwrap().samples = (None, None);
+    }
+
+    /// (daemon receive -> this process, spacing between consecutive samples)
+    pub fn link_stats(&self) -> (Option<LatReport>, Option<LatReport>) {
+        let g = self.0.lock().unwrap();
+        (g.transport.report(), g.interval.report())
     }
 }
 

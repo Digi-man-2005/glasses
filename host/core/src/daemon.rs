@@ -257,11 +257,31 @@ pub struct Inner {
     comp_state: Mutex<CompState>,
     layout_store: LayoutStore,
     capture_report: Mutex<Option<(Instant, Value)>>,
+    orient: broadcast::Sender<OrientMsg>,
+    anchor_report: Mutex<Option<(Instant, Value)>>,
     frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
 #[derive(Clone)]
 pub struct Daemon(pub Arc<Inner>);
+
+/// One orientation sample for the compositor's last-moment reprojection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct OrientMsg {
+    /// w, x, y, z of the smoothed, recentred orientation.
+    pub q: [f32; 4],
+    /// When the daemon received the IMU sample (microseconds since the Unix epoch).
+    pub t_us: u64,
+}
+
+pub fn unix_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
+/// Software part of the head-motion budget (orientation received -> frame submitted).
+pub const HEAD_MOTION_BUDGET_MS: f32 = 8.0;
+/// What we tell the user the anchor costs the game's own input latency until measured.
+pub const DEFAULT_CONTENT_LAG_MS: u32 = 20;
 
 pub struct Platform {
     pub display: Arc<dyn DisplayBackend>,
@@ -301,6 +321,8 @@ impl Daemon {
             comp_state: Mutex::new(CompState::new()),
             layout_store: LayoutStore::new(cfg.dir().join("work_layout.json")),
             capture_report: Mutex::new(None),
+            orient: broadcast::channel(64).0,
+            anchor_report: Mutex::new(None),
             frame_stats: Mutex::new(None),
             cfg,
         };
@@ -557,6 +579,7 @@ impl Daemon {
         let t = self.0.start.elapsed().as_secs_f32();
         let q = self.0.imu.lock().unwrap().push(s.quat(), t);
         self.comp(CompositorCmd::Orientation(q));
+        let _ = self.0.orient.send(OrientMsg { q: [q.w, q.x, q.y, q.z], t_us: unix_us() });
         let us = t0.elapsed().as_micros();
         if us > 1000 {
             warn!(us, "orientation processing slow (budget: part of 8 ms)");
@@ -833,7 +856,8 @@ impl Daemon {
     }
 
     /// Toggle the 3DoF anchor (GAME only). Default path stays at 0 ms added latency.
-    pub async fn set_anchor(&self, on: bool) -> Result<(), RpcError> {
+    /// Returns the notice shown to the user when the anchor was turned on.
+    pub async fn set_anchor(&self, on: bool) -> Result<Option<String>, RpcError> {
         if self.mode() != Mode::Game {
             return Err(RpcError::App("the 3DoF anchor is only available in GAME mode".into()));
         }
@@ -844,7 +868,44 @@ impl Daemon {
         }
         self.0.anchor.store(on, Ordering::SeqCst);
         self.comp(CompositorCmd::Renderer { path: if on { RendererPath::Anchored } else { RendererPath::Passthrough } });
-        Ok(())
+        if !on {
+            *self.0.anchor_report.lock().unwrap() = None;
+            return Ok(None);
+        }
+        // the anchor shows a capture of the game: say what that costs the game's own input lag
+        let lag = self.content_lag_ms();
+        let note = format!("Anchor adds ~{lag} ms input lag");
+        self.notify(note.clone(), 5000);
+        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag}));
+        Ok(Some(note))
+    }
+
+    /// Measured capture-to-present latency (median) if the compositor has reported one, else the default.
+    fn content_lag_ms(&self) -> u32 {
+        let g = self.0.capture_report.lock().unwrap();
+        g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0).map(|m| m.round().max(1.0) as u32).unwrap_or(DEFAULT_CONTENT_LAG_MS)
+    }
+
+    pub fn subscribe_orientation(&self) -> broadcast::Receiver<OrientMsg> {
+        self.0.orient.subscribe()
+    }
+
+    /// The compositor's anchor measurements (head-motion and content latency, prediction).
+    pub fn report_anchor(&self, v: Value) {
+        *self.0.anchor_report.lock().unwrap() = Some((Instant::now(), v));
+    }
+
+    fn anchor_latency_json(&self) -> Value {
+        let head = self.0.anchor_report.lock().unwrap().as_ref().map(|(at, v)| {
+            let mut v = v.clone();
+            v["age_ms"] = json!(at.elapsed().as_millis() as u64);
+            v["head_motion_budget_ms"] = json!(HEAD_MOTION_BUDGET_MS);
+            if let Some(p95) = v["head_motion_ms"]["p95"].as_f64() {
+                v["head_motion_within_budget"] = json!(p95 < HEAD_MOTION_BUDGET_MS as f64);
+            }
+            v
+        });
+        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag_ms(), "report": head})
     }
 
     // ───────────────────────── overlay ─────────────────────────
@@ -1286,6 +1347,7 @@ impl Daemon {
             "display_warning": st.display_warning,
             "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
             "anchor": self.0.anchor.load(Ordering::SeqCst),
+            "anchor_latency": self.anchor_latency_json(),
             "overlay": {"cards": cards, "toasts": toasts},
             "work": {"layout": self.0.layout.lock().unwrap().clone(), "focus": self.0.comp_state.lock().unwrap().focus, "fov_h_deg": self.0.comp_state.lock().unwrap().fov_h_deg, "fov_source": self.0.comp_state.lock().unwrap().fov_source.clone()},
             "capture": self.0.capture_report.lock().unwrap().as_ref().map(|(at, v)| {

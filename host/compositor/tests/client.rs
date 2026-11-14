@@ -62,7 +62,7 @@ async fn snapshot_on_connect_then_live_updates() {
     r.d.set_eye_offsets(EyeOffsets { left_x: 5, left_y: 0, right_x: 0, right_y: -2 }, false).await.unwrap();
     r.d.set_pattern(Some(Pattern::Checker)).unwrap();
     let (tx, rx) = mpsc::channel();
-    let handle = client::spawn(r.port, r.token_file.clone(), move |e| {
+    let handle = client::spawn(r.port, r.token_file.clone(), Default::default(), move |e| {
         let _ = tx.send(e);
     });
     // snapshot reflects the state that existed before the client connected
@@ -93,7 +93,7 @@ async fn snapshot_on_connect_then_live_updates() {
 async fn calibration_session_driven_through_the_client() {
     let r = rig("calib").await;
     let (tx, rx) = mpsc::channel();
-    let handle = client::spawn(r.port, r.token_file.clone(), move |e| {
+    let handle = client::spawn(r.port, r.token_file.clone(), Default::default(), move |e| {
         let _ = tx.send(e);
     });
     next(&rx, "connect", |e| matches!(e, ClientEvent::Connected { .. }));
@@ -121,13 +121,13 @@ async fn calibration_session_driven_through_the_client() {
 async fn client_retries_quietly_while_the_daemon_is_unreachable() {
     let r = rig("reconnect").await;
     let (tx, rx) = mpsc::channel();
-    let _h = client::spawn(r.port, r.token_file.clone(), move |e| {
+    let _h = client::spawn(r.port, r.token_file.clone(), Default::default(), move |e| {
         let _ = tx.send(e);
     });
     next(&rx, "first connect", |e| matches!(e, ClientEvent::Connected { .. }));
     // a client pointed at a dead port keeps retrying quietly and never panics
     let (tx2, rx2) = mpsc::channel();
-    let _h2 = client::spawn(1, r.token_file.clone(), move |e| {
+    let _h2 = client::spawn(1, r.token_file.clone(), Default::default(), move |e| {
         let _ = tx2.send(e);
     });
     assert!(rx2.recv_timeout(Duration::from_millis(1500)).is_err(), "no events while the daemon is unreachable");
