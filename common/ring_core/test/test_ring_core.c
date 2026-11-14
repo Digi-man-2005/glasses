@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ring_vectors_gen.h"
+#include "rc_app.h"
 #include "rc_gesture.h"
 #include "rc_proto.h"
 
@@ -91,7 +92,68 @@ static void test_swipe_and_seq(void) {
     CHECK(s.dropped == 2);
 }
 
+/* run an app with a scripted gesture and collect the kinds it emits */
+static int run_script(int script, rc_event_t *out, int max, uint32_t until) {
+    rc_config_t c; rc_config_defaults(&c);
+    rc_app_t a; rc_app_init(&a, &c);
+    int n = 0;
+    CHECK(rc_app_script_start(&a, script, 0));
+    CHECK(!rc_app_script_start(&a, script, 1)); /* one at a time */
+    for (uint32_t t = 0; t <= until; t++) {
+        rc_event_t ev[RC_APP_MAX_OUT];
+        int m = rc_app_update(&a, t, false, ev);
+        for (int i = 0; i < m && n < max; i++) out[n++] = ev[i];
+    }
+    CHECK(!rc_app_script_running(&a));
+    return n;
+}
+
+static void test_app_scripts(void) {
+    rc_event_t e[32];
+    int n = run_script(RC_SCRIPT_PRESS, e, 32, 1000);
+    CHECK(n == 3 && e[0].kind == RC_EV_PRESS_DOWN && e[1].kind == RC_EV_PRESS_UP && e[2].kind == RC_EV_PRESS);
+    CHECK(e[0].seq == 0 && e[1].seq == 1 && e[2].seq == 2); /* numbered in order */
+    CHECK(e[2].ts_ms >= 80 + 300);
+    n = run_script(RC_SCRIPT_DOUBLE, e, 32, 1000);
+    CHECK(n == 5 && e[4].kind == RC_EV_DOUBLE_PRESS);
+    n = run_script(RC_SCRIPT_LONG, e, 32, 1500);
+    CHECK(n == 4 && e[1].kind == RC_EV_LONG_PRESS_START && e[3].kind == RC_EV_LONG_PRESS_RELEASE);
+    n = run_script(RC_SCRIPT_SWIPE_UP, e, 32, 100);
+    CHECK(n == 1 && e[0].kind == RC_EV_SWIPE_UP && e[0].arg == 120);
+    n = run_script(RC_SCRIPT_SWIPE_DOWN, e, 32, 100);
+    CHECK(n == 1 && e[0].kind == RC_EV_SWIPE_DOWN);
+    /* ALL: press, double, long, swipe up, swipe down, in that order, with strictly increasing seq */
+    n = run_script(RC_SCRIPT_ALL, e, 32, 8000);
+    const rc_ev_t want[] = {RC_EV_PRESS_DOWN, RC_EV_PRESS_UP, RC_EV_PRESS,
+                            RC_EV_PRESS_DOWN, RC_EV_PRESS_UP, RC_EV_PRESS_DOWN, RC_EV_PRESS_UP, RC_EV_DOUBLE_PRESS,
+                            RC_EV_PRESS_DOWN, RC_EV_LONG_PRESS_START, RC_EV_PRESS_UP, RC_EV_LONG_PRESS_RELEASE,
+                            RC_EV_SWIPE_UP, RC_EV_SWIPE_DOWN};
+    CHECK(n == (int)(sizeof want / sizeof *want));
+    for (int i = 0; i < n && i < (int)(sizeof want / sizeof *want); i++) { CHECK(e[i].kind == want[i]); CHECK(e[i].seq == i); }
+    /* a real button works alongside; the swipe floor from the config applies to the touch sensor */
+    rc_config_t c; rc_config_defaults(&c);
+    rc_app_t a; rc_app_init(&a, &c);
+    rc_event_t one;
+    CHECK(rc_app_swipe(&a, 5, true, 50, &one) && one.kind == RC_EV_SWIPE_UP && one.seq == 0);
+    CHECK(!rc_app_swipe(&a, 6, true, 5, &one));
+    c.swipe_min_speed = 0; rc_app_set_config(&a, &c);
+    CHECK(rc_app_swipe(&a, 7, false, 1, &one) && one.seq == 1);
+    CHECK(!rc_app_script_start(&a, 99, 0) && !rc_app_script_start(&a, -1, 0));
+}
+
+static void test_hid_usages(void) {
+    uint16_t u;
+    CHECK(rc_hid_usage(RC_EV_PRESS, &u) && u == 0xCD);
+    CHECK(rc_hid_usage(RC_EV_DOUBLE_PRESS, &u) && u == 0xB5);
+    CHECK(rc_hid_usage(RC_EV_LONG_PRESS_START, &u) && u == 0xB6);
+    CHECK(rc_hid_usage(RC_EV_SWIPE_UP, &u) && u == 0xE9);
+    CHECK(rc_hid_usage(RC_EV_SWIPE_DOWN, &u) && u == 0xEA);
+    CHECK(!rc_hid_usage(RC_EV_PRESS_DOWN, &u) && !rc_hid_usage(RC_EV_PRESS_UP, &u) && !rc_hid_usage(RC_EV_LONG_PRESS_RELEASE, &u));
+}
+
 int main(void) {
+    test_app_scripts();
+    test_hid_usages();
     test_events();
     test_config_and_version();
     test_timelines();

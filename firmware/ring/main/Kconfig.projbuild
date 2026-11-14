@@ -1,0 +1,9 @@
+menu "Ring stand-in"
+    config RING_TEST_MODE
+        bool "Test mode: scripted gestures via the Control characteristic"
+        default y
+        help
+            The Control characteristic (write, encrypted) starts scripted gestures through the real
+            gesture recogniser, and sets the reported battery level. For automated tests; turn off
+            for anything that is not a bench stand-in.
+endmenu

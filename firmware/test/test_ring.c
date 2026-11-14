@@ -7,6 +7,7 @@
 #include "gl_dev.h"
 #include "gl_ringlink.h"
 #include "gl_store.h"
+#include "rc_app.h"
 #include "vectors_gen.h"
 
 static int checks, failures;
@@ -372,7 +373,76 @@ static void test_hid_learn_failures_and_requests(void) {
     CHECK(nev == 1 && evmsg[0] == GL_EV_RING && evp[0][0] == 3 && dev.brightness_req == b); /* kind 3 = swipe next */
 }
 
+/* ---- the ring firmware's logic and the glasses firmware's logic, wired together in-process ---- */
+static void ring_run(rc_app_t *a, uint32_t t0, uint32_t until, int drop_nth) {
+    int count = 0;
+    for (uint32_t t = 0; t <= until; t++) {
+        rc_event_t ev[RC_APP_MAX_OUT];
+        int n = rc_app_update(a, t, false, ev);
+        for (int i = 0; i < n; i++) {
+            uint8_t wire[RC_EVENT_LEN], back[RC_EVENT_LEN];
+            rc_event_encode(&ev[i], wire);          /* what goes over the air ... */
+            rc_event_t rx;
+            CHECK(rc_event_decode(wire, RC_EVENT_LEN, &rx));  /* ... and what the glasses decode */
+            rc_event_encode(&rx, back);
+            CHECK(memcmp(wire, back, RC_EVENT_LEN) == 0);
+            if (drop_nth && ++count % drop_nth == 0) continue; /* radio loss */
+            gl_dev_ring_event(&dev, t0 + t, &rx);
+        }
+        gl_dev_tick(&dev, t0 + t);
+    }
+}
+
+static void test_ring_firmware_loopback(void) {
+    rc_config_t cfg; rc_config_defaults(&cfg);
+    /* press: one dimming step, after classification (double press is bound by default) */
+    fresh_flash(); boot(0);
+    rc_app_t a; rc_app_init(&a, &cfg);
+    rc_app_script_start(&a, RC_SCRIPT_PRESS, 0);
+    ring_run(&a, 0, 1000, 0);
+    CHECK(dev.dimming == 333);
+    /* double press: video toggled, dimming untouched */
+    fresh_flash(); boot(0); rc_app_init(&a, &cfg);
+    uint8_t v0 = dev.video_setting;
+    rc_app_script_start(&a, RC_SCRIPT_DOUBLE, 0);
+    ring_run(&a, 0, 1000, 0);
+    CHECK(dev.dimming == 0 && dev.video_setting != v0);
+    /* long press: panel sleeps on the long-press start; the release does nothing more */
+    fresh_flash(); boot(0); rc_app_init(&a, &cfg);
+    rc_app_script_start(&a, RC_SCRIPT_LONG, 0);
+    ring_run(&a, 0, 1500, 0);
+    CHECK(!dev.panel_on);
+    /* swipes: brightness up and down */
+    fresh_flash(); boot(0); rc_app_init(&a, &cfg);
+    dev.brightness_req = 500;
+    rc_app_script_start(&a, RC_SCRIPT_SWIPE_UP, 0); ring_run(&a, 0, 50, 0);
+    CHECK(dev.brightness_req == 600);
+    rc_app_script_start(&a, RC_SCRIPT_SWIPE_DOWN, 100); ring_run(&a, 100, 50, 0);
+    CHECK(dev.brightness_req == 500);
+    /* the whole script, hosted: every event (14) is forwarded with the right kind, nothing is acted on */
+    fresh_flash(); boot(0); rc_app_init(&a, &cfg);
+    req(0, GL_MSG_HOST_CLAIM, (const uint8_t[]){0x20, 0x03}, 2);
+    nev = 0; int ev_before = 0; (void)ev_before;
+    rc_app_script_start(&a, RC_SCRIPT_ALL, 0);
+    /* keep the lease alive while the script runs (the host would be pinging) */
+    for (uint32_t t = 0; t <= 8000; t++) {
+        rc_event_t ev[RC_APP_MAX_OUT];
+        int n = rc_app_update(&a, t, false, ev);
+        for (int i = 0; i < n; i++) gl_dev_ring_event(&dev, t, &ev[i]);
+        if (t % 200 == 0) req(t, GL_MSG_PING, (const uint8_t[]){1, 0, 0, 0}, 4);
+    }
+    int rings = 0; for (int i = 0; i < nev; i++) rings += evmsg[i] == GL_EV_RING;
+    CHECK(rings == 14 && nev == 14); /* every ring event of the script was forwarded, nothing else */
+    CHECK(dev.dimming == 0 && dev.panel_on);
+    /* lost packets: the glasses count them and keep working */
+    fresh_flash(); boot(0); rc_app_init(&a, &cfg);
+    dev.brightness_req = 300;
+    for (int k = 0; k < 5; k++) { rc_app_script_start(&a, RC_SCRIPT_SWIPE_UP, k * 100u); ring_run(&a, k * 100u, 50, k == 2 ? 1 : 0); }
+    CHECK(dev.ring_seq.lost == 1 && dev.brightness_req == 700); /* four of five swipes arrived, the gap was counted */
+}
+
 int main(void) {
+    test_ring_firmware_loopback();
     test_hid_parsing();
     test_hid_learn_and_use();
     test_hid_learn_failures_and_requests();

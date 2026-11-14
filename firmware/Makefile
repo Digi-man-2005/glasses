@@ -2,7 +2,7 @@
 CC ?= cc
 CFLAGS = -std=c11 -Wall -Wextra -Werror -pedantic -g -fsanitize=address,undefined -Icomponents/glasses_core/include -I$(RING)/include -Itest
 RING = ../common/ring_core
-SRC = $(wildcard components/glasses_core/*.c) $(RING)/rc_proto.c $(RING)/rc_gesture.c
+SRC = $(wildcard components/glasses_core/*.c) $(RING)/rc_proto.c $(RING)/rc_gesture.c $(RING)/rc_app.c
 
 test/vectors_gen.h: ../protocol/vectors.json ../tools/gen_c_vectors.py
 	python3 ../tools/gen_c_vectors.py $@
