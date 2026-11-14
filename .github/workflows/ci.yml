@@ -107,8 +107,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build (hardware transports on)
         run: cargo build --workspace --all-targets
-      - name: Test
-        run: cargo test --workspace --no-fail-fast
+      - name: Test (everything but the compositor)
+        run: cargo test --workspace --exclude glasses-compositor --no-fail-fast
+      - name: Test the compositor (one thread: software Vulkan crashes when devices are created concurrently)
+        run: cargo test -p glasses-compositor --no-fail-fast -- --test-threads=1
       - name: GPU adapter report (software Vulkan on the runner)
         shell: bash
         run: cargo test -p glasses-compositor --test gpu --test gpu_work --test gpu_anchor --test gpu_burnin -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sed -E 's/^test [a-z_0-9]+ \.\.\. //' | sort | uniq -c
