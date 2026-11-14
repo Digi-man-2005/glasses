@@ -59,6 +59,9 @@ jobs:
         run: cargo build --workspace --all-targets
       - name: Test (protocol, daemon, compositor, simulator integration)
         run: cargo test --workspace --no-fail-fast
+      - name: GPU adapter report (offscreen tests run, or skip, on this runner)
+        shell: bash
+        run: cargo test -p glasses-compositor --test gpu -- --nocapture --test-threads=1 2>&1 | grep -E "GPU adapter|SKIPPED|test result" | sort | uniq -c
       - name: Build simulator-only daemon
         run: cargo build -p glassesd --no-default-features
       - name: Shared vectors are current
