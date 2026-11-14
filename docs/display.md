@@ -45,5 +45,5 @@ abort, SIGKILL, victim+guard) against it; `display_modes.rs` drives WORK<->GAME 
 ## Limits
 
 * >60 Hz and VRR on a real display are untested: the development machine has only a 60 Hz panel.
-* Windows is compile-checked only. There the guard cannot tell a live process from a dead one by
-  pid, so a stale journal is applied at the next start rather than skipped.
+* Windows is compile-checked locally; CI runs the restore tests there (process liveness uses
+  `OpenProcess` + `GetExitCodeProcess`). It has not been tried on a real glasses display.

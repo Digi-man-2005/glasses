@@ -89,10 +89,28 @@ pub fn pid_alive(pid: u32) -> bool {
         let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
         r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: plain handle query on a process id; the handle is closed before returning.
+        unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => {
+                    let mut code = 0u32;
+                    let ok = GetExitCodeProcess(h, &mut code).is_ok();
+                    let _ = CloseHandle(h);
+                    ok && code == STILL_ACTIVE
+                }
+                Err(_) => false, // no such process (or no access, which only happens for other users' processes)
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        false // no portable cheap check; treated as dead (documented in docs/display.md)
+        false
     }
 }
 

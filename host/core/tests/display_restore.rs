@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const HARNESS: &str = env!("CARGO_BIN_EXE_glassesd-displaytest");
 const GUARD: &str = env!("CARGO_BIN_EXE_glassesd-guard");
+#[cfg(unix)]
 const DAEMON: &str = env!("CARGO_BIN_EXE_glassesd");
 
 fn original() -> DisplayMode {

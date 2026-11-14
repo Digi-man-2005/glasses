@@ -43,7 +43,7 @@ getrandom = "0.2"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 glasses-sim = { path = "../../sim" }
