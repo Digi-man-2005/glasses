@@ -11,7 +11,8 @@ Two setups:
 - **STANDALONE**: plugged into a console through an HDMI-to-USB-C dock, no host software; ring and button
   still control dimming, brightness, 2D/side-by-side and sleep.
 
-**Status: milestone M1 done** (protocol, simulator, daemon, firmware skeleton). Nothing has run on real hardware yet.
+**Status:** M1 done (protocol, simulator, daemon, firmware skeleton); M2 in review (compositor, test patterns,
+calibration tool). Nothing has run on real glasses yet.
 Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See `docs/architecture.md`.
 
 ## Layout
@@ -23,7 +24,9 @@ Panel, bridge, dimming driver and IMU drivers are stubs (`TODO(datasheet)`). See
 | `host/core/` | `glassesd` daemon (device, modes, calibration, IMU, overlay, JSON-RPC API) |
 | `host/cli/` | `glassesctl` |
 | `sim/` | mock glasses device speaking the real protocol over TCP |
-| `host/compositor/`, `tools/calibration/`, `sdk/` | planned (M2 onwards) |
+| `host/compositor/` | `glasses-compositor`: side-by-side renderer, preview window, test patterns, optics hook |
+| `tools/calibration/`, `tools/optics/` | `glasses-calibrate` alignment tool; optics files (identity + TEST warp) |
+| `sdk/` | planned (M3) |
 
 ## Build and test (macOS, Windows)
 
@@ -44,6 +47,16 @@ cargo run -p glassesctl -- status                   # terminal 3
 cargo run -p glassesctl -- mode game
 ```
 
+## Compositor preview (macOS/Windows)
+
+```sh
+cargo run -p glasses-compositor -- --preview      # with glasses-sim + glassesd running
+cargo run -p glassesctl -- pattern crosshair      # also: vertical colorbars text checker black pacing off
+cargo run -p glassesctl -- offset left 3 -2       # per-eye pixel offsets, saved to device and host
+```
+
+See [docs/compositor.md](docs/compositor.md).
+
 ## Firmware (ESP32-S3, compile only so far)
 
 Needs ESP-IDF 5.3 with `cmake` and `ninja` on PATH. **Source `export.sh` in the same shell first**:
@@ -56,6 +69,8 @@ cd firmware && idf.py set-target esp32s3 && idf.py build
 ## Docs
 
 - [Architecture](docs/architecture.md)
+- [Compositor, patterns, calibration](docs/compositor.md)
+- [Local API](protocol/api.md)
 - [Protocol specification](protocol/spec.md)
 - [Setup](docs/setup.md)
 - [Troubleshooting](docs/troubleshooting.md)
