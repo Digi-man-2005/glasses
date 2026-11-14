@@ -3,3 +3,5 @@
 pub mod frame;
 pub mod geometry;
 pub mod patterns;
+pub mod optics;
+pub mod reference;
