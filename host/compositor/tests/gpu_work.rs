@@ -93,7 +93,7 @@ fn one_to_one_copies_source_pixels_exactly_with_no_filtering() {
     let p = monitors::place(&spec(ScaleMode::OneToOne), &proj(), EYE, (500, 300)).unwrap();
     assert_eq!(p.mapping, Mapping::OneToOne);
     assert_eq!((p.dest.w, p.dest.h), (500, 300));
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     let l = left(&f);
     for y in 0..300u32 {
         for x in 0..500u32 {
@@ -117,7 +117,7 @@ fn one_to_one_crop_and_pan_of_a_larger_source_are_exact() {
     m.pan_y = -21;
     let p = monitors::place(&m, &proj(), EYE, (1600, 900)).unwrap();
     assert!(p.crop.w < 1600 && p.crop.h < 900, "cropped, not scaled");
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     let l = left(&f);
     let want = reference::blit_exact(&src, p.crop);
     for y in 0..p.dest.h {
@@ -149,7 +149,7 @@ fn lanczos_downscale_matches_the_cpu_reference() {
     let p = monitors::place(&spec(ScaleMode::Fit), &proj(), EYE, (1280, 720)).unwrap();
     assert_eq!(p.mapping, Mapping::Scaled);
     assert!(p.dest.w < 1280, "this is a downscale");
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     let want = reference::lanczos_resample(&src, p.crop, p.dest.w, p.dest.h);
     let (bad, worst) = compare_region(&left(&f), &p, &want, 2);
     let total = (p.dest.w * p.dest.h) as usize;
@@ -164,7 +164,7 @@ fn lanczos_upscale_matches_the_cpu_reference_too() {
     g.w.upload_source(0, 200, 112, &bgra(&src));
     let p = monitors::place(&spec(ScaleMode::Fit), &proj(), EYE, (200, 112)).unwrap();
     assert!(p.dest.w > 200, "this is an upscale");
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     let want = reference::lanczos_resample(&src, p.crop, p.dest.w, p.dest.h);
     let (bad, worst) = compare_region(&left(&f), &p, &want, 2);
     assert!(bad * 1000 < (p.dest.w * p.dest.h) as usize, "{bad} pixels off (worst {worst})");
@@ -184,7 +184,7 @@ fn downscaling_does_not_alias_a_pixel_checker() {
     }
     g.w.upload_source(0, 1280, 720, &bgra(&chk));
     let p = monitors::place(&spec(ScaleMode::Fit), &proj(), EYE, (1280, 720)).unwrap();
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     let l = left(&f);
     for y in (p.dest.y + 20)..(p.dest.y + p.dest.h as i32 - 20) {
         for x in (p.dest.x + 20)..(p.dest.x + p.dest.w as i32 - 20) {
@@ -207,7 +207,7 @@ fn preset_monitors_land_side_by_side_each_with_its_own_source() {
         g.w.upload_source(i, 320, 180, &bgra(&flat));
         draws.push(MonitorDraw { slot: i, placement: monitors::place(m, &proj(), EYE, (320, 180)).unwrap() });
     }
-    let f = frame(&mut g, &WorkPlan { monitors: draws.clone(), overlay: None });
+    let f = frame(&mut g, &WorkPlan { monitors: draws.clone(), overlay: None, anchor: None });
     let l = left(&f);
     let cy = EYE.h / 2;
     for (i, d) in draws.iter().enumerate() {
@@ -236,7 +236,7 @@ fn overlay_composite_matches_the_reference_for_alpha_disparity_shift_and_dim() {
     let layer = overlay_layer();
     g.w.set_overlay(&layer);
     let od = OverlayDraw { shift: (1, -2), disparity_px: 3, dim: 0.6 };
-    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: Some(od) });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: Some(od), anchor: None });
 
     let mon = reference::lanczos_resample(&src, p.crop, p.dest.w, p.dest.h);
     let mut base = Image::black(EYE.w, EYE.h);
@@ -267,14 +267,14 @@ fn overlay_disparity_moves_the_two_eyes_in_opposite_directions() {
     let mut l = Layer::transparent(EYE.w, EYE.h);
     l.fill_rect(Rect { x: 100, y: 100, w: 20, h: 20 }, [255, 255, 255], 255);
     g.w.set_overlay(&l);
-    let f = frame(&mut g, &WorkPlan { monitors: vec![], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 4, dim: 1.0 }) });
+    let f = frame(&mut g, &WorkPlan { monitors: vec![], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 4, dim: 1.0 }), anchor: None });
     // nearer than the screen: the left eye's image shifts right, the right eye's shifts left
     assert_eq!(left(&f).get(102, 110), [255, 255, 255]);
     assert_eq!(left(&f).get(101, 110), [0, 0, 0]);
     assert_eq!(right(&f).get(98, 110), [255, 255, 255]);
     assert_eq!(right(&f).get(121, 110), [0, 0, 0]);
     // zero disparity: identical eyes
-    let f0 = frame(&mut g, &WorkPlan { monitors: vec![], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 0, dim: 1.0 }) });
+    let f0 = frame(&mut g, &WorkPlan { monitors: vec![], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 0, dim: 1.0 }), anchor: None });
     assert!(left(&f0) == right(&f0));
 }
 
@@ -290,7 +290,7 @@ fn dimming_scales_overlay_brightness_but_not_the_monitors_beneath() {
     l.fill_rect(Rect { x: 0, y: 0, w: 50, h: 50 }, [200, 200, 200], 255);
     g.w.set_overlay(&l);
     let at = |dim: f32, g: &mut Rig| {
-        let f = frame(g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 0, dim }) });
+        let f = frame(g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: Some(OverlayDraw { shift: (0, 0), disparity_px: 0, dim }), anchor: None });
         (left(&f).get(10, 10)[0], left(&f).get((p.dest.x + 100) as u32, (p.dest.y + 100) as u32)[0])
     };
     let (ov_full, mon_full) = at(1.0, &mut g);
@@ -313,20 +313,20 @@ fn new_frames_and_size_changes_show_up_immediately() {
     let place = |s: (u32, u32)| monitors::place(&spec(ScaleMode::OneToOne), &proj(), EYE, s).unwrap();
     g.w.upload_source(0, 200, 100, &bgra(&solid(200, 100, [255, 0, 0])));
     let p1: Placement = place((200, 100));
-    let f1 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p1 }], overlay: None });
+    let f1 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p1 }], overlay: None, anchor: None });
     assert_eq!(left(&f1).get(320, 180), [255, 0, 0]);
     g.w.upload_source(0, 200, 100, &bgra(&solid(200, 100, [0, 255, 0])));
-    let f2 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p1 }], overlay: None });
+    let f2 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p1 }], overlay: None, anchor: None });
     assert_eq!(left(&f2).get(320, 180), [0, 255, 0], "a new frame replaces the old one");
     // the source changes resolution (window resized): texture is recreated, no crash
     g.w.upload_source(0, 300, 150, &bgra(&solid(300, 150, [0, 0, 255])));
     assert_eq!(g.w.source_size(0), Some((300, 150)));
     let p2 = place((300, 150));
-    let f3 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p2 }], overlay: None });
+    let f3 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p2 }], overlay: None, anchor: None });
     assert_eq!(left(&f3).get(320, 180), [0, 0, 255]);
     // a source that is gone draws nothing (black), it does not crash
     g.w.clear_source(0);
-    let f4 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p2 }], overlay: None });
+    let f4 = frame(&mut g, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p2 }], overlay: None, anchor: None });
     assert_eq!(left(&f4).get(320, 180), [0, 0, 0]);
 }
 
@@ -337,7 +337,7 @@ fn work_content_goes_through_offsets_like_everything_else() {
     let src = patterns::crosshair(200, 112, Eye::Left, None);
     g.w.upload_source(0, 200, 112, &bgra(&src));
     let p = monitors::place(&spec(ScaleMode::OneToOne), &proj(), EYE, (200, 112)).unwrap();
-    g.w.draw(&g.r, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None });
+    g.w.draw(&g.r, &WorkPlan { monitors: vec![MonitorDraw { slot: 0, placement: p }], overlay: None, anchor: None });
     g.r.compose(Layout::Sbs, &EyeOffsets { left_x: 7, left_y: 3, right_x: 0, right_y: 0 }, true);
     let f = g.r.read_frame().unwrap();
     let (l, r) = (left(&f), right(&f));

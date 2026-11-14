@@ -19,4 +19,5 @@ pub mod overlay_render;
 pub mod gpu_work;
 pub mod capture;
 pub mod work;
+pub mod anchor;
 pub mod shot;
