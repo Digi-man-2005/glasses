@@ -9,6 +9,7 @@ pub mod imu;
 pub mod input;
 pub mod mode;
 pub mod overlay;
+pub mod pattern;
 pub mod rpc;
 pub mod video;
 #[cfg(feature = "hardware")]

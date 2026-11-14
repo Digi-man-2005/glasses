@@ -1,10 +1,11 @@
 //! JSON-RPC method dispatch (transport-independent, so tests can call it directly).
 
 use crate::calibration::Eye;
-use crate::daemon::{Daemon, RpcError};
+use crate::daemon::{Daemon, FrameStatsReport, RpcError};
+use crate::pattern::Pattern;
 use crate::input::{InputEvent, Source};
 use crate::overlay::{CardPatch, MonitorSpec, WorkLayout};
-use glasses_proto::{Mode, RingKind, VideoFormat};
+use glasses_proto::{EyeOffsets, Mode, RingKind, VideoFormat};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -86,6 +87,25 @@ struct NudgeP {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PatternP {
+    /// A pattern name, or "off".
+    name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OffsetsP {
+    left_x: i16,
+    left_y: i16,
+    right_x: i16,
+    right_y: i16,
+    #[serde(default = "yes")]
+    save: bool,
+}
+fn yes() -> bool {
+    true
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FinishP {
     save: bool,
 }
@@ -156,6 +176,21 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         "calibration_nudge" => {
             let a: NudgeP = p(params)?;
             Ok(json!({"offsets": d.calibration_nudge(a.eye, a.dx, a.dy).await?}))
+        }
+        "set_pattern" => {
+            let a: PatternP = p(params)?;
+            let pat = if a.name == "off" { None } else { Some(Pattern::parse(&a.name).ok_or_else(|| RpcError::Params(format!("unknown pattern {:?}; try one of: off, {}", a.name, Pattern::ALL.map(|p| p.name()).join(", "))))?) };
+            d.set_pattern(pat)?;
+            Ok(json!({"pattern": pat}))
+        }
+        "set_eye_offsets" => {
+            let a: OffsetsP = p(params)?;
+            d.set_eye_offsets(EyeOffsets { left_x: a.left_x, left_y: a.left_y, right_x: a.right_x, right_y: a.right_y }, a.save).await
+        }
+        "get_compositor_state" => Ok(d.compositor_state()),
+        "report_frame_stats" => {
+            d.report_frame_stats(p::<FrameStatsReport>(params)?);
+            Ok(json!({}))
         }
         "finish_calibration" => d.finish_calibration(p::<FinishP>(params)?.save).await,
         other => Err(RpcError::NotFound(other.into())),

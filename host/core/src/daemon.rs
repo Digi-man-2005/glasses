@@ -1,6 +1,7 @@
 //! glassesd core: device supervision, mode execution, input, overlay, calibration.
 
 use crate::calibration::{plan_sync, CalibSession, CalibStore, Eye};
+use crate::pattern::Pattern;
 use crate::config::Config;
 use crate::device::{DeviceClient, DeviceError, DeviceMsg};
 use crate::display::{mode_for, AudioController, DisplayController};
@@ -11,6 +12,7 @@ use crate::video::{self, Mismatch};
 use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast, WorkLayout};
 use glasses_proto::calib::SyncAction;
 use glasses_proto::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -54,34 +56,99 @@ impl Connector for NoHardwareConnector {
     }
 }
 
-/// Everything the compositor needs, pushed as state changes.
-#[derive(Debug, Clone)]
+/// Everything the compositor needs, pushed as state changes. Also forwarded to API
+/// clients (the compositor process) as `compositor` notifications, except `Orientation`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum CompositorCmd {
-    Renderer(RendererPath),
-    Offsets(EyeOffsets),
+    Renderer { path: RendererPath },
+    /// `software` = the compositor must apply them (the bridge does not).
+    Offsets { offsets: EyeOffsets, software: bool },
     Overlay(OverlaySnapshot),
     Layout(WorkLayout),
+    #[serde(skip)]
     Orientation(Quat),
     Recentre,
-    FocusMonitor(i32),
-    /// Calibration pattern on/off with the working offsets.
-    Calibration(Option<CalibView>),
-    OutputSbs(bool),
+    FocusMonitor { index: i32 },
+    /// Calibration view on/off.
+    Calibration { view: Option<CalibView> },
+    OutputSbs { sbs: bool },
+    /// Test pattern on/off.
+    Pattern { pattern: Option<Pattern> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OverlaySnapshot {
     pub cards: Vec<Card>,
     pub toasts: Vec<Toast>,
     pub focus: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CalibView {
     pub offsets: EyeOffsets,
     pub eye: Eye,
     pub vertical_axis: bool,
     pub vertical_ok: bool,
+    pub vertical_error_px: i16,
+}
+
+/// Snapshot a (re)connecting compositor needs to catch up.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompState {
+    pub renderer: RendererPath,
+    pub offsets: EyeOffsets,
+    pub software_offsets: bool,
+    pub output_sbs: bool,
+    pub pattern: Option<Pattern>,
+    pub calibration: Option<CalibView>,
+    pub layout: WorkLayout,
+    pub overlay: OverlaySnapshot,
+}
+
+impl CompState {
+    fn new() -> Self {
+        CompState {
+            renderer: RendererPath::Off,
+            offsets: EyeOffsets::ZERO,
+            software_offsets: true,
+            output_sbs: true,
+            pattern: None,
+            calibration: None,
+            layout: WorkLayout::default_for(1),
+            overlay: OverlaySnapshot { cards: vec![], toasts: vec![], focus: None },
+        }
+    }
+
+    fn apply(&mut self, c: &CompositorCmd) {
+        match c {
+            CompositorCmd::Renderer { path } => self.renderer = *path,
+            CompositorCmd::Offsets { offsets, software } => {
+                self.offsets = offsets.clone();
+                self.software_offsets = *software;
+            }
+            CompositorCmd::Overlay(o) => self.overlay = o.clone(),
+            CompositorCmd::Layout(l) => self.layout = l.clone(),
+            CompositorCmd::OutputSbs { sbs } => self.output_sbs = *sbs,
+            CompositorCmd::Pattern { pattern } => self.pattern = *pattern,
+            CompositorCmd::Calibration { view } => self.calibration = view.clone(),
+            CompositorCmd::Orientation(_) | CompositorCmd::Recentre | CompositorCmd::FocusMonitor { .. } => {}
+        }
+    }
+}
+
+/// Frame-time report sent by the compositor (see `report_frame_stats`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrameStatsReport {
+    pub frames: u64,
+    pub avg_ms: f32,
+    pub p50_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
+    pub missed: u64,
+    pub fps: f32,
+    pub target_hz: f32,
+    pub window: String,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +235,8 @@ pub struct Inner {
     connector: Arc<dyn Connector>,
     pub last_overlay_latency_us: AtomicU64,
     input_tx: mpsc::UnboundedSender<InputEvent>,
+    comp_state: Mutex<CompState>,
+    frame_stats: Mutex<Option<FrameStatsReport>>,
 }
 
 #[derive(Clone)]
@@ -209,6 +278,8 @@ impl Daemon {
             connector: platform.connector,
             last_overlay_latency_us: AtomicU64::new(0),
             input_tx,
+            comp_state: Mutex::new(CompState::new()),
+            frame_stats: Mutex::new(None),
             cfg,
         };
         let d = Daemon(Arc::new(inner));
@@ -230,7 +301,35 @@ impl Daemon {
     }
 
     fn comp(&self, c: CompositorCmd) {
+        if !matches!(c, CompositorCmd::Orientation(_)) {
+            self.0.comp_state.lock().unwrap().apply(&c);
+            if let Ok(v) = serde_json::to_value(&c) {
+                self.emit("compositor", v);
+            }
+        }
         let _ = self.0.comp.send(c);
+    }
+
+    /// True when the compositor must apply per-eye offsets itself (the bridge cannot).
+    async fn software_offsets(&self) -> bool {
+        match self.0.device.read().await.as_ref() {
+            Some(d) => d.info.caps & caps::HW_EYE_OFFSETS == 0,
+            None => true,
+        }
+    }
+
+    async fn send_offsets(&self, offsets: EyeOffsets) {
+        let software = self.software_offsets().await;
+        self.comp(CompositorCmd::Offsets { offsets, software });
+    }
+
+    pub fn compositor_state(&self) -> Value {
+        serde_json::to_value(&*self.0.comp_state.lock().unwrap()).unwrap_or(Value::Null)
+    }
+
+    pub fn report_frame_stats(&self, r: FrameStatsReport) {
+        info!(avg_ms = r.avg_ms, p99_ms = r.p99_ms, missed = r.missed, fps = r.fps, target_hz = r.target_hz, window = %r.window, "compositor frame stats");
+        *self.0.frame_stats.lock().unwrap() = Some(r);
     }
 
     pub fn mode(&self) -> Mode {
@@ -320,7 +419,7 @@ impl Daemon {
         *self.0.device.write().await = None;
         self.0.anchor.store(false, Ordering::SeqCst);
         if self.0.calib.lock().unwrap().take().is_some() {
-            self.comp(CompositorCmd::Calibration(None));
+            self.comp(CompositorCmd::Calibration { view: None });
         }
         warn!(%serial, "glasses disconnected");
         self.emit("device_disconnected", json!({"serial": serial}));
@@ -379,7 +478,7 @@ impl Daemon {
             }
         };
         *self.0.calib_cache.lock().unwrap() = current.clone();
-        self.comp(CompositorCmd::Offsets(current.offsets));
+        self.send_offsets(current.offsets).await;
     }
 
     // ───────────────────────── device events ─────────────────────────
@@ -475,6 +574,9 @@ impl Daemon {
         mm.commit(&t);
         *self.0.mode_now.lock().unwrap() = target;
         self.0.anchor.store(false, Ordering::SeqCst);
+        if self.pattern().is_some() {
+            self.comp(CompositorCmd::Pattern { pattern: None });
+        }
         info!(from = ?prev, to = ?target, ms = started.elapsed().as_millis() as u64, "mode switched");
         self.evaluate_mismatch();
         self.emit("mode_changed", json!({"mode": target, "previous": prev}));
@@ -510,7 +612,7 @@ impl Daemon {
             Step::Brightness(v) => {
                 dev.call(Request::SetBrightness(*v)).await?;
             }
-            Step::Renderer(r) => self.comp(CompositorCmd::Renderer(*r)),
+            Step::Renderer(r) => self.comp(CompositorCmd::Renderer { path: *r }),
             Step::Imu(on) => {
                 dev.call(Request::ImuEnable { enable: *on, rate_hz: 0 }).await?;
                 if *on {
@@ -557,7 +659,7 @@ impl Daemon {
             Err(e) => Some(e.to_string()),
         };
         self.0.state.lock().unwrap().display_warning = warning;
-        self.comp(CompositorCmd::OutputSbs(sbs));
+        self.comp(CompositorCmd::OutputSbs { sbs });
     }
 
     // ───────────────────────── simple device setters ─────────────────────────
@@ -660,7 +762,7 @@ impl Daemon {
             self.0.imu.lock().unwrap().recentre();
         }
         self.0.anchor.store(on, Ordering::SeqCst);
-        self.comp(CompositorCmd::Renderer(if on { RendererPath::Anchored } else { RendererPath::Passthrough }));
+        self.comp(CompositorCmd::Renderer { path: if on { RendererPath::Anchored } else { RendererPath::Passthrough } });
         Ok(())
     }
 
@@ -784,6 +886,10 @@ impl Daemon {
                     self.emit("card_dismissed", json!({"id": id}));
                 }
             }
+            Action::Next | Action::Previous if self.pattern().is_some() => {
+                let p = self.pattern().unwrap();
+                let _ = self.set_pattern(Some(if a == Action::Next { p.next() } else { p.prev() }));
+            }
             Action::Next | Action::Previous => {
                 let fwd = a == Action::Next;
                 let moved = {
@@ -798,7 +904,7 @@ impl Daemon {
                     *f = (*f + if fwd { 1 } else { n - 1 }) % n.max(1);
                     let v = *f;
                     drop(f);
-                    self.comp(CompositorCmd::FocusMonitor(v));
+                    self.comp(CompositorCmd::FocusMonitor { index: v });
                 }
             }
             Action::SummonAssistant => self.emit("assistant_summoned", json!({})),
@@ -810,7 +916,7 @@ impl Daemon {
     // ───────────────────────── calibration ─────────────────────────
 
     fn calib_view(s: &CalibSession) -> CalibView {
-        CalibView { offsets: s.working.clone(), eye: s.eye, vertical_axis: s.vertical_axis, vertical_ok: s.vertical_ok() }
+        CalibView { offsets: s.working.clone(), eye: s.eye, vertical_axis: s.vertical_axis, vertical_ok: s.vertical_ok(), vertical_error_px: s.working.vertical_error() }
     }
 
     pub async fn start_calibration(&self) -> Result<Value, RpcError> {
@@ -819,7 +925,7 @@ impl Daemon {
         }
         let start = self.0.calib_cache.lock().unwrap().offsets.clone();
         let s = CalibSession::new(start);
-        self.comp(CompositorCmd::Calibration(Some(Self::calib_view(&s))));
+        self.comp(CompositorCmd::Calibration { view: Some(Self::calib_view(&s)) });
         *self.0.calib.lock().unwrap() = Some(s);
         Ok(json!({"status": "started"}))
     }
@@ -839,8 +945,8 @@ impl Daemon {
         if let Ok(d) = self.device().await {
             let _ = d.call(Request::SetEyeOffsets(off.clone())).await;
         }
-        self.comp(CompositorCmd::Offsets(off));
-        self.comp(CompositorCmd::Calibration(Some(view)));
+        self.send_offsets(off).await;
+        self.comp(CompositorCmd::Calibration { view: Some(view) });
     }
 
     /// True when the event was consumed by an active calibration session.
@@ -870,12 +976,12 @@ impl Daemon {
 
     pub async fn finish_calibration(&self, save: bool) -> Result<Value, RpcError> {
         let s = self.0.calib.lock().unwrap().take().ok_or_else(|| RpcError::App("no calibration in progress".into()))?;
-        self.comp(CompositorCmd::Calibration(None));
+        self.comp(CompositorCmd::Calibration { view: None });
         let d = self.device().await?;
         if !save {
             let off = s.cancel();
             d.call(Request::SetEyeOffsets(off.clone())).await?;
-            self.comp(CompositorCmd::Offsets(off));
+            self.send_offsets(off).await;
             return Ok(json!({"saved": false}));
         }
         let base = self.0.calib_cache.lock().unwrap().clone();
@@ -884,17 +990,64 @@ impl Daemon {
             _ => 0,
         };
         let c = s.finish(&base, dev_gen);
+        let stored = self.persist_calibration(&d, c).await?;
+        Ok(json!({"saved": true, "generation": stored.generation, "vertical_error_px": stored.offsets.vertical_error()}))
+    }
+
+    /// Write a calibration to the device flash and the host mirror, and tell the compositor.
+    /// Returns what the device actually stored.
+    async fn persist_calibration(&self, d: &Arc<DeviceClient>, c: Calibration) -> Result<Calibration, RpcError> {
         d.call(Request::SetCalibration(c.clone())).await?;
         d.call(Request::SaveCalibration).await?;
-        // read back what the device actually stored, mirror that
         let stored = match d.call(Request::GetCalibration).await? {
             ResponseBody::Calibration(c) => *c,
             _ => c,
         };
         self.0.store.save(&d.info.serial, &stored).map_err(|e| RpcError::App(e.to_string()))?;
         *self.0.calib_cache.lock().unwrap() = stored.clone();
-        self.comp(CompositorCmd::Offsets(stored.offsets.clone()));
-        Ok(json!({"saved": true, "generation": stored.generation, "vertical_error_px": stored.offsets.vertical_error()}))
+        self.send_offsets(stored.offsets.clone()).await;
+        Ok(stored)
+    }
+
+    /// Set both eyes' offsets: applied immediately; with `save`, also persisted to the
+    /// device and host so they survive a restart. Not allowed during a calibration session.
+    pub async fn set_eye_offsets(&self, off: EyeOffsets, save: bool) -> Result<Value, RpcError> {
+        if !off.in_range() {
+            return Err(RpcError::Params(format!("offsets must be within ±{} px", glasses_proto::calib::OFFSET_LIMIT)));
+        }
+        if self.0.calib.lock().unwrap().is_some() {
+            return Err(RpcError::App("a calibration session is in progress; finish or cancel it first".into()));
+        }
+        let d = self.device().await?;
+        d.call(Request::SetEyeOffsets(off.clone())).await?;
+        self.send_offsets(off.clone()).await;
+        if !save {
+            return Ok(json!({"saved": false, "offsets": off}));
+        }
+        let mut base = self.0.calib_cache.lock().unwrap().clone();
+        base.offsets = off;
+        base.valid = true;
+        base.generation += 1;
+        let stored = self.persist_calibration(&d, base).await?;
+        Ok(json!({"saved": true, "generation": stored.generation, "offsets": stored.offsets}))
+    }
+
+    // ───────────────────────── test patterns ─────────────────────────
+
+    /// Show (or clear) a test pattern. The compositor must be in the video path.
+    pub fn set_pattern(&self, p: Option<Pattern>) -> Result<(), RpcError> {
+        if p.is_some() {
+            let r = self.0.comp_state.lock().unwrap().renderer;
+            if r != RendererPath::Compositor {
+                return Err(RpcError::App(format!("test patterns need the compositor in the video path (renderer is {r:?}; enter WORK mode)")));
+            }
+        }
+        self.comp(CompositorCmd::Pattern { pattern: p });
+        Ok(())
+    }
+
+    pub fn pattern(&self) -> Option<Pattern> {
+        self.0.comp_state.lock().unwrap().pattern
     }
 
     // ───────────────────────── status ─────────────────────────
@@ -923,6 +1076,8 @@ impl Daemon {
             "overlay": {"cards": cards, "toasts": toasts},
             "calibration": {"valid": cal.valid, "generation": cal.generation, "offsets": cal.offsets, "in_progress": self.0.calib.lock().unwrap().is_some()},
             "last_overlay_latency_us": self.0.last_overlay_latency_us.load(Ordering::Relaxed),
+            "pattern": self.pattern(),
+            "compositor": {"frame_stats": *self.0.frame_stats.lock().unwrap(), "software_offsets": self.0.comp_state.lock().unwrap().software_offsets},
         })
     }
 
