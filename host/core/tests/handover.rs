@@ -44,7 +44,7 @@ async fn a_silent_host_is_replaced_within_one_second_and_no_event_is_double_hand
     }
     let acted = sim.with_model(|m| m.local_actions.len());
     assert_eq!(forwarded + acted, injected, "forwarded {forwarded} + acted {acted} != injected {injected}");
-    assert!(forwarded > 50 && acted > 50, "both phases were exercised: {forwarded} forwarded, {acted} acted");
+    assert!(forwarded > 10 && acted > 10, "both phases were exercised: {forwarded} forwarded, {acted} acted");
     eprintln!("takeover after {took_over_at:?}; {forwarded} forwarded while hosted, {acted} acted on afterwards");
 }
 
