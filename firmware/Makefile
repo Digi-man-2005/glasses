@@ -24,6 +24,7 @@ test: build-host/test_core build-host/test_store build-host/test_ring
 	./build-host/test_store
 	./build-host/test_ring
 	$(MAKE) -C $(RING) test
+	sh test/test_pins.sh
 
 clean:
 	rm -rf build-host
