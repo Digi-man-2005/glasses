@@ -242,6 +242,8 @@ impl App {
             let m = self.pick_monitor(el).ok_or("no display found")?;
             tracing::info!("full-screen on display {:?} ({}x{})", m.name(), m.size().width, m.size().height);
             // the display we draw on is the glasses' display: it must never be captured
+            let (p, sz) = (m.position(), m.size());
+            self.state.capture_mut().note_glasses_display(p.x, p.y, sz.width, sz.height);
             if let Some(id) = native_display_id(&m) {
                 tracing::info!(display_id = id, "this display is excluded from capture (feedback loop)");
                 self.state.capture_mut().exclude_ctx_mut().glasses_displays.push(id);

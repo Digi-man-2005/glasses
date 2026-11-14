@@ -8,6 +8,7 @@
 
 pub mod manager;
 pub mod os;
+pub mod linux;
 pub mod sim;
 
 pub use manager::{Applied, DisplayManager, DisplayPolicy, GuardMode, Journal};
@@ -103,6 +104,11 @@ pub trait DisplayBackend: Send + Sync {
     fn modes(&self, id: &str) -> Result<Vec<DisplayMode>, DisplayError>;
     fn current(&self, id: &str) -> Result<DisplayMode, DisplayError>;
     fn set_mode(&self, id: &str, mode: &DisplayMode) -> Result<(), DisplayError>;
+    /// false: this backend can only list (a desktop with no tool to change modes); the manager then says so
+    /// instead of trying and failing.
+    fn can_set(&self) -> bool {
+        true
+    }
 }
 
 /// Rebuild a backend from its `spec()` (used by the guard process and journal recovery).

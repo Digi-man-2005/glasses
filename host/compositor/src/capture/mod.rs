@@ -7,12 +7,16 @@
 //! - frames live in memory only: nothing in this module writes to disk (a test enforces it).
 
 pub mod fake;
+pub mod pixels;
+pub mod portal;
 mod resolve;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(all(target_os = "linux", feature = "linux-capture"))]
+mod linux;
 
 pub use resolve::{apply_exclusions, resolve, ExcludeCtx, ExcludeReason, ResolveError};
 
@@ -117,6 +121,11 @@ impl FrameSlot {
 
 pub trait CaptureStream: Send {
     fn stop(&mut self);
+    /// A stream that starts asynchronously (the Linux portal asks the user first) reports a problem here instead of at
+    /// `start`: polled by the manager every tick; `Some` marks the source as failed.
+    fn failure(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub trait CaptureBackend: Send {
@@ -125,6 +134,9 @@ pub trait CaptureBackend: Send {
     fn permission(&self) -> Permission;
     fn list_sources(&mut self) -> Result<Vec<SourceInfo>, CaptureError>;
     fn start(&mut self, src: &SourceInfo, slot: FrameSlot) -> Result<Box<dyn CaptureStream>, CaptureError>;
+    /// Where the glasses' display is on the desktop (x, y, w, h): for backends that cannot exclude it from a list
+    /// (the Linux portal picker) and must check after the user has chosen.
+    fn note_glasses_display(&mut self, _x: i32, _y: i32, _w: u32, _h: u32) {}
 }
 
 /// The capture backend for this platform.
@@ -137,7 +149,12 @@ pub fn platform_backend(own_pid: u32) -> Box<dyn CaptureBackend> {
     {
         Box::new(windows::WindowsBackend::new(own_pid))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(target_os = "linux", feature = "linux-capture"))]
+    {
+        let _ = own_pid;
+        Box::new(linux::PortalBackend::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "linux-capture"))))]
     {
         let _ = own_pid;
         Box::new(Unsupported)
@@ -156,7 +173,7 @@ impl CaptureBackend for Unsupported {
         Permission::Unknown
     }
     fn list_sources(&mut self) -> Result<Vec<SourceInfo>, CaptureError> {
-        Err(CaptureError::Unsupported("no capture backend on this platform yet (Linux capture arrives in M6); use --fake-capture to try the layout".into()))
+        Err(CaptureError::Unsupported("no capture backend on this platform yet (on Linux build with `--features linux-capture`); use --fake-capture to try the layout".into()))
     }
     fn start(&mut self, _: &SourceInfo, _: FrameSlot) -> Result<Box<dyn CaptureStream>, CaptureError> {
         Err(CaptureError::Unsupported("no capture backend on this platform yet".into()))
@@ -225,13 +242,16 @@ pub struct CaptureManager {
     listed_at: Option<Instant>,
     permission: Permission,
     list_error: Option<String>,
+    /// Sources whose stream failed after starting (user cancelled the picker, chose the glasses' display): do not
+    /// restart them (and re-open a dialog) before this has passed.
+    backoff: HashMap<SourceSpec, Instant>,
     /// Re-list at most this often (windows come and go).
     pub refresh_every: Duration,
 }
 
 impl CaptureManager {
     pub fn new(backend: Box<dyn CaptureBackend>, ctx: ExcludeCtx) -> CaptureManager {
-        CaptureManager { backend, ctx, active: HashMap::new(), states: HashMap::new(), sources: Vec::new(), listed_at: None, permission: Permission::Unknown, list_error: None, refresh_every: Duration::from_secs(2) }
+        CaptureManager { backend, ctx, active: HashMap::new(), states: HashMap::new(), sources: Vec::new(), listed_at: None, permission: Permission::Unknown, list_error: None, backoff: HashMap::new(), refresh_every: Duration::from_secs(2) }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -240,6 +260,11 @@ impl CaptureManager {
 
     pub fn permission(&self) -> Permission {
         self.permission
+    }
+
+    /// Tell the backend where the glasses' display is on the desktop (for backends that can only check after the user chose).
+    pub fn note_glasses_display(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.backend.note_glasses_display(x, y, w, h);
     }
 
     pub fn exclude_ctx_mut(&mut self) -> &mut ExcludeCtx {
@@ -286,8 +311,18 @@ impl CaptureManager {
             }
         }
         self.states.retain(|k, _| chosen.contains(k));
+        self.backoff.retain(|k, _| chosen.contains(k));
         if chosen.is_empty() {
             return;
+        }
+        // streams that start asynchronously can fail later (the user closed the picker, picked the glasses' display)
+        let failed: Vec<(SourceSpec, String)> = self.active.iter_mut().filter_map(|(k, a)| a.stream.failure().map(|m| (k.clone(), m))).collect();
+        for (k, msg) in failed {
+            if let Some(mut a) = self.active.remove(&k) {
+                a.stream.stop();
+            }
+            self.states.insert(k.clone(), SpecState::Failed(msg));
+            self.backoff.insert(k, Instant::now());
         }
         self.permission = self.backend.permission();
         if self.permission == Permission::Denied {
@@ -336,6 +371,9 @@ impl CaptureManager {
                     if let Some(mut old) = self.active.remove(spec) {
                         old.stream.stop();
                     }
+                    if self.backoff.get(spec).map_or(false, |t| t.elapsed() < Duration::from_secs(60)) {
+                        continue; // it just failed: keep the explanation on screen instead of opening the dialog again
+                    }
                     let slot = FrameSlot::new();
                     match self.backend.start(&info, slot.clone()) {
                         Ok(stream) => {
@@ -380,6 +418,59 @@ impl CaptureManager {
 impl Drop for CaptureManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Starts(Arc<AtomicUsize>);
+    struct Failing(bool);
+
+    impl CaptureStream for Failing {
+        fn stop(&mut self) {}
+        fn failure(&mut self) -> Option<String> {
+            self.0.then(|| "you chose the glasses' own display".to_string())
+        }
+    }
+
+    impl CaptureBackend for Starts {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn permission(&self) -> Permission {
+            Permission::Unknown
+        }
+        fn list_sources(&mut self) -> Result<Vec<SourceInfo>, CaptureError> {
+            Ok(vec![SourceInfo { native_id: 1, kind: SourceKind::Display, index: 0, title: "Screen".into(), app: String::new(), owner_pid: 0, width: 10, height: 10, excluded: None }])
+        }
+        fn start(&mut self, _: &SourceInfo, _: FrameSlot) -> Result<Box<dyn CaptureStream>, CaptureError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Failing(true)))
+        }
+    }
+
+    #[test]
+    fn a_stream_that_fails_after_starting_is_explained_and_not_restarted_in_a_loop() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut m = CaptureManager::new(Box::new(Starts(starts.clone())), ExcludeCtx { own_pid: 1, glasses_displays: vec![] });
+        m.refresh_every = Duration::ZERO;
+        let chosen = [SourceSpec::Display(0)];
+        m.sync(&chosen);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        m.sync(&chosen); // the failure is noticed here
+        assert!(matches!(m.state(&chosen[0]), Some(SpecState::Failed(msg)) if msg.contains("glasses' own display")));
+        for _ in 0..20 {
+            m.sync(&chosen);
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "no new dialog every frame");
+        assert!(matches!(m.state(&chosen[0]), Some(SpecState::Failed(_))), "the explanation stays");
+        // choosing something else and coming back clears the backoff
+        m.sync(&[]);
+        m.sync(&chosen);
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 }
 

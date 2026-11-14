@@ -169,6 +169,10 @@ impl DisplayManager {
     /// Switch the glasses display to the closest advertised mode for `want`.
     pub fn apply(&self, want: &Wanted) -> Result<Applied, DisplayError> {
         let Some(target) = self.resolve_target()? else { return Ok(Applied::NoTarget) };
+        if !self.backend.can_set() {
+            // a desktop with no tool to change modes: say so, change nothing, arm no guard
+            return Err(DisplayError::Unsupported(format!("cannot change the mode of {} on this desktop: set {}x{}@{} in the display settings", target.name, want.width, want.height, want.hz)));
+        }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.original.is_some() && st.target.as_ref().map(|t| &t.id) != Some(&target.id) {
             warn!(old = ?st.target.as_ref().map(|t| &t.id), new = %target.id, "the glasses display changed: restoring the old one first");
@@ -435,6 +439,42 @@ mod tests {
 
     fn want(w: u32, h: u32, hz: u32) -> Wanted {
         Wanted { width: w, height: h, hz, vrr: false }
+    }
+
+    /// A backend that can list but not change (a desktop without a mode-setting tool).
+    struct ReadOnly(Arc<SimDisplay>);
+    impl DisplayBackend for ReadOnly {
+        fn name(&self) -> &'static str {
+            "readonly"
+        }
+        fn spec(&self) -> String {
+            "os".into()
+        }
+        fn list(&self) -> Result<Vec<DisplayInfo>, DisplayError> {
+            self.0.list()
+        }
+        fn modes(&self, id: &str) -> Result<Vec<DisplayMode>, DisplayError> {
+            self.0.modes(id)
+        }
+        fn current(&self, id: &str) -> Result<DisplayMode, DisplayError> {
+            self.0.current(id)
+        }
+        fn set_mode(&self, id: &str, m: &DisplayMode) -> Result<(), DisplayError> {
+            self.0.set_mode(id, m)
+        }
+        fn can_set(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_read_only_backend_changes_nothing_and_says_what_to_do() {
+        let sim = Arc::new(SimDisplay::memory(SimConfig::default()));
+        let m = DisplayManager::new(Arc::new(ReadOnly(sim.clone())), DisplayPolicy::default());
+        let e = m.apply(&want(3840, 1080, 60)).unwrap_err();
+        assert!(matches!(e, DisplayError::Unsupported(_)) && e.to_string().contains("display settings") && e.to_string().contains("3840x1080@60"), "{e}");
+        assert!(sim.ops().is_empty(), "not a single change was attempted");
+        assert_eq!(m.status()["guard"], "off");
     }
 
     #[test]
