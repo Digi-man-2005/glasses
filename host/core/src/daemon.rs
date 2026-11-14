@@ -487,8 +487,13 @@ impl Daemon {
             *self.0.mode_now.lock().unwrap() = Mode::Off;
         }
         if want != Mode::Off {
-            if let Err(e) = self.set_mode(want).await {
-                warn!(error = %e, "could not enter {want:?} after connect");
+            // OFF -> GAME is not a legal transition; the way back goes through WORK
+            let path: &[Mode] = if want == Mode::Game { &[Mode::Work, Mode::Game] } else { &[Mode::Work] };
+            for m in path {
+                if let Err(e) = self.set_mode(*m).await {
+                    warn!(error = %e, "could not enter {m:?} after connect");
+                    break;
+                }
             }
         }
         Ok(())

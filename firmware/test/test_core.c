@@ -39,7 +39,7 @@ static uint8_t req(uint32_t now, uint16_t msg, const uint8_t *p, size_t n) {
 }
 static uint8_t req16(uint32_t now, uint16_t msg, uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; return req(now, msg, b, 2); }
 static uint8_t req8(uint32_t now, uint16_t msg, uint8_t v) { return req(now, msg, &v, 1); }
-static void claim(uint32_t now) { req16(now, GL_MSG_HOST_CLAIM, 2000); }
+static void claim(uint32_t now) { req16(now, GL_MSG_HOST_CLAIM, 800); }
 
 static int wire_of(uint8_t kind, uint16_t msg, uint16_t seq, const uint8_t *p, size_t n, uint8_t *w) { return gl_frame_encode(kind, msg, seq, p, n, w, GL_MAX_WIRE); }
 static int same(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) { return an == bn && memcmp(a, b, an) == 0; }
@@ -136,7 +136,7 @@ static void test_response_and_event_bytes_match_rust(void) {
     dev.hw_revision = 3;
     dev.caps = 1 | (1 << 1) | (1 << 6);
     dev.mode = GL_MODE_WORK; dev.brightness_req = 600; dev.dimming = 100; dev.panel_on = true; dev.imu_enabled = false;
-    dev.temp_x10 = 312; dev.video_setting = GL_VF_AUTO; dev.video_detected = 2; dev.host_owned = true; dev.ring_connected = false;
+    dev.temp_x10 = 312; dev.video_setting = GL_VF_AUTO; dev.video_detected = 2; dev.host_owned = true; dev.lease_expires = 0x7FFFFFFFu; dev.ring_connected = false;
     dev.rx_bad_frames = 4; dev.reset_reason = 1; dev.start_ms = 0;
     req(123456, GL_MSG_GET_INFO, NULL, 0);
     uint8_t w[GL_MAX_WIRE];
@@ -159,7 +159,7 @@ static void test_response_and_event_bytes_match_rust(void) {
     CHECK(wn > 0 && same(w, (size_t)wn, resp_frames[2].data, resp_frames[2].len));
 
     /* events: ring tap @1000, thermal 48.0C cap 800, video SBS 3840x1080@90 */
-    fresh(); claim(0); nev = 0;
+    fresh(); claim(900); nev = 0;
     gl_dev_ring_input(&dev, 1000, GL_RING_TAP);
     CHECK(nev == 1);
     wn = wire_of(GL_KIND_EVENT, evs[0].msg, 1, evs[0].p, evs[0].n, w);
@@ -246,13 +246,13 @@ static void test_lease(void) {
     req8(1, GL_MSG_SET_MODE, GL_MODE_WORK);
     req16(1, GL_MSG_SET_DIMMING, 100);
     req8(1, GL_MSG_SET_VIDEO_FORMAT, GL_VF_SBS);
-    gl_dev_tick(&dev, 1999);
+    gl_dev_tick(&dev, 799);
     CHECK(dev.host_owned);
     uint8_t n[4] = {1, 0, 0, 0};
-    req(1500, GL_MSG_PING, n, 4); /* renews to 3500 */
-    gl_dev_tick(&dev, 3000);
+    req(500, GL_MSG_PING, n, 4); /* renews to 1300 */
+    gl_dev_tick(&dev, 1000);
     CHECK(dev.host_owned);
-    gl_dev_tick(&dev, 3600);
+    gl_dev_tick(&dev, 1400);
     CHECK(!dev.host_owned && dev.mode == GL_MODE_GAME && dev.video_setting == GL_VF_AUTO);
     CHECK(dev.dimming == 0); /* WORK dimming not remembered as the standalone level */
     gl_dev_ring_input(&dev, 4000, GL_RING_DOUBLE);
@@ -378,6 +378,95 @@ static void test_button(void) {
     CHECK(btn_run(glitch, 2, 1000, &n) < 0 && n == 0); /* 5 ms glitch is not a press */
 }
 
+static void test_handover(void) {
+    /* leases are clamped: a 60 s request becomes 800 ms */
+    fresh(); req16(0, GL_MSG_HOST_CLAIM, 60000);
+    CHECK(dev.host_owned && dev.lease_ms == GL_LEASE_MAX_MS && dev.lease_expires == GL_LEASE_MAX_MS);
+    /* a late PING does not revive an expired lease */
+    uint8_t nonce[4] = {1, 0, 0, 0};
+    req(GL_LEASE_MAX_MS + 5, GL_MSG_PING, nonce, 4);
+    CHECK(!dev.host_owned);
+    /* a timely PING renews it */
+    fresh(); req16(0, GL_MSG_HOST_CLAIM, 800);
+    req(700, GL_MSG_PING, nonce, 4);
+    gl_dev_tick(&dev, 1400);
+    CHECK(dev.host_owned);
+    gl_dev_tick(&dev, 1500);
+    CHECK(!dev.host_owned);
+    /* USB unplug/suspend: immediate, with STANDALONE defaults restored */
+    fresh(); claim(0);
+    req8(1, GL_MSG_SET_MODE, GL_MODE_WORK);
+    gl_dev_host_lost(&dev, 5);
+    CHECK(!dev.host_owned && dev.mode == GL_MODE_GAME && dev.video_setting == GL_VF_AUTO);
+    /* for a ring event at EVERY millisecond around expiry: forwarded XOR acted, decided by the lease alone */
+    int wrong = 0;
+    for (uint32_t t = 0; t < 1000; t++) {
+        fresh(); req16(0, GL_MSG_HOST_CLAIM, 800);
+        nev = 0;
+        uint16_t before = dev.dimming;
+        gl_dev_ring_input(&dev, t, GL_RING_TAP);
+        int forwarded = nev, acted = dev.dimming != before;
+        if (forwarded + acted != 1 || (forwarded == 1) != (t < 800)) wrong++;
+    }
+    CHECK(wrong == 0);
+    /* same for the button path */
+    wrong = 0;
+    for (uint32_t t = 700; t < 900; t++) {
+        fresh(); req16(0, GL_MSG_HOST_CLAIM, 800);
+        nev = 0;
+        uint16_t before = dev.dimming;
+        gl_dev_button_input(&dev, t, GL_BTN_CLICK);
+        int forwarded = nev, acted = dev.dimming != before;
+        if (forwarded + acted != 1 || (forwarded == 1) != (t < 800)) wrong++;
+    }
+    CHECK(wrong == 0);
+    /* takeover latency from the last sign of life with the firmware's 50 ms tick: < 1 s */
+    fresh(); req16(0, GL_MSG_HOST_CLAIM, 800);
+    uint32_t t = 0;
+    while (dev.host_owned && t < 2000) { t += 50; gl_dev_tick(&dev, t); }
+    CHECK(!dev.host_owned && t <= 850);
+}
+
+/* ---- boot: ordering and budget with instrumented drivers and a fake clock ---- */
+static uint32_t fake_t;
+static char order[16]; static int ord_n;
+static uint16_t dim_at_power_on, bri_at_power_on;
+static uint32_t lat_panel = 1000, lat_bridge = 300, lat_dim = 5, lat_bri = 5;
+static int b_power(void *c, bool on) { (void)c; if (on) { fake_t += lat_panel; order[ord_n++] = 'P'; } return 0; }
+static int b_bri(void *c, uint16_t v) { (void)c; fake_t += lat_bri; bri_at_power_on = v; order[ord_n++] = 'B'; return 0; }
+static int b_dim(void *c, uint16_t v) { (void)c; fake_t += lat_dim; dim_at_power_on = v; order[ord_n++] = 'D'; return 0; }
+static int b_vf(void *c, uint8_t f) { (void)c; fake_t += lat_bridge; order[ord_n++] = f == GL_VF_AUTO ? 'V' : 'v'; return 0; }
+static uint32_t fake_now(void *c) { (void)c; return fake_t; }
+
+static void test_boot(void) {
+    gl_drivers_t d; gl_stub_drivers(&d);
+    d.panel.set_power = b_power; d.panel.set_brightness = b_bri; d.dimming.set_level = b_dim; d.bridge.set_video_format = b_vf;
+    /* remembered dimming comes from the store */
+    gl_settings_t st; gl_settings_defaults(&st); st.dimming = 666; st.mapping_n = 0;
+    gl_stub_reset();
+    gl_drivers_t sd; gl_stub_drivers(&sd);
+    sd.store.save_settings(sd.store.ctx, &st);
+    d.store = sd.store;
+    fake_t = 0; ord_n = 0;
+    gl_dev_init(&dev, &d, emit, NULL, 0);
+    uint32_t took = gl_dev_start(&dev, fake_now, NULL);
+    order[ord_n] = 0;
+    /* dimming and brightness are applied BEFORE the panel powers on, then video goes to auto; nothing waits for a host */
+    CHECK(strcmp(order, "DBDBPV") == 0); /* init: D B (panel dark); start: D B, then P, then V */
+    CHECK(dim_at_power_on == 666 && dev.dimming == 666 && dev.persisted_dimming == 666);
+    CHECK(!dev.host_owned && dev.mode == GL_MODE_GAME && dev.video_setting == GL_VF_AUTO && dev.panel_on);
+    CHECK(took == 5 + 5 + 1000 + 300);
+    CHECK(dev.boot_ready_ms == fake_t);
+    /* the budget: ROM+bootloader estimate + app side (here: slow-ish drivers) must stay within 3 s */
+    CHECK(GL_BOOT_ROM_ESTIMATE_MS + dev.boot_ready_ms <= GL_BOOT_BUDGET_MS);
+    /* and a driver set that is too slow for the budget is caught by the same check */
+    lat_panel = 2500; fake_t = 0; ord_n = 0;
+    gl_dev_init(&dev, &d, emit, NULL, 0);
+    gl_dev_start(&dev, fake_now, NULL);
+    CHECK(GL_BOOT_ROM_ESTIMATE_MS + dev.boot_ready_ms > GL_BOOT_BUDGET_MS);
+    lat_panel = 1000;
+}
+
 static void test_imu_rate(void) {
     /* the anchor's 8 ms head-motion budget needs >= 200 Hz: default 400, never below 200, never above 400 */
     uint8_t b[3];
@@ -408,6 +497,8 @@ int main(void) {
     test_command_errors();
     test_calibration_persistence();
     test_imu_rate();
+    test_handover();
+    test_boot();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

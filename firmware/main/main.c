@@ -51,7 +51,7 @@ static void on_usb_rx(const uint8_t *data, size_t len) {
     gl_unlock();
 }
 
-/* 10 ms: button; 100 ms: lease, thermal, video-format detection; watchdog fed here. */
+/* 10 ms: button; 50 ms: lease, thermal, video-format detection; watchdog fed here. */
 static void control_task(void *arg) {
     (void)arg;
     esp_task_wdt_add(NULL);
@@ -64,7 +64,7 @@ static void control_task(void *arg) {
         int b = gl_button_update(&btn, now, button_gpio_pressed());
         gl_lock();
         if (b >= 0) gl_dev_button_input(&g_dev, now, (uint8_t)b);
-        if (now - last_slow >= 100) {
+        if (now - last_slow >= 50) {
             last_slow = now;
             gl_dev_tick(&g_dev, now);
             uint8_t det = 0;
@@ -79,6 +79,8 @@ static void control_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
+
+static uint32_t boot_now(void *ctx) { (void)ctx; return app_now_ms(); }
 
 /* Orderly restart: write pending settings now (a power cut loses at most the last 2 s of changes). */
 static void shutdown_flush(void) {
@@ -105,6 +107,12 @@ void app_main(void) {
     gl_stub_drivers(&drv);
     if (flash_store_init(&drv.store) != 0) ESP_LOGE(TAG, "no flash store: settings will not persist this boot");
     gl_dev_init(&g_dev, &drv, emit_event, NULL, app_now_ms());
+
+    /* STANDALONE-usable before anything else is brought up (BLE below does not block it) */
+    {
+        gl_dev_start(&g_dev, boot_now, NULL);
+        ESP_LOGI(TAG, "boot: usable %u ms after app start (budget %u ms incl. ~%u ms ROM+bootloader estimate)", (unsigned)g_dev.boot_ready_ms, GL_BOOT_BUDGET_MS, GL_BOOT_ROM_ESTIMATE_MS);
+    }
 
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);

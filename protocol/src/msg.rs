@@ -600,3 +600,7 @@ mod tests {
         assert_eq!(ButtonAction::Press.as_ring_kind(), None);
     }
 }
+
+/// `HOST_CLAIM` leases are clamped to this by the firmware: with its 50 ms housekeeping tick a
+/// vanished host is replaced by STANDALONE in well under 1 s (spec §5).
+pub const LEASE_MAX_MS: u16 = 800;

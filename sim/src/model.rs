@@ -45,6 +45,7 @@ impl Default for ModelConfig {
 pub const DIM_STEPS: [u16; 4] = [0, 333, 666, 1000];
 const BRIGHTNESS_STEP: i32 = 100;
 const MIN_CAP: u16 = 200;
+const SLOW_TICK_MS: u64 = 50;
 
 pub struct DeviceModel {
     cfg: ModelConfig,
@@ -62,6 +63,7 @@ pub struct DeviceModel {
     host_owned: bool,
     lease_ms: u16,
     lease_expires: Option<u64>,
+    last_slow_tick: u64,
     pub ring_connected: bool,
     cap_permille: u16,
     last_thermal_step: Option<u64>,
@@ -94,6 +96,7 @@ impl DeviceModel {
             host_owned: false,
             lease_ms: 0,
             lease_expires: None,
+            last_slow_tick: 0,
             ring_connected: true,
             cap_permille: 1000,
             last_thermal_step: None,
@@ -193,6 +196,9 @@ impl DeviceModel {
     /// Handle one request. Returns status, body and any events to emit.
     pub fn handle(&mut self, now_ms: u64, req: Request) -> (Status, ResponseBody, Vec<Event>) {
         use ResponseBody as B;
+        if !matches!(req, Request::HostClaim { .. }) {
+            self.check_lease(now_ms); // an expired lease is not renewed by a late PING
+        }
         let ok = |b| (Status::Ok, b, vec![]);
         match req {
             Request::GetInfo => ok(B::Info(Box::new(self.info(now_ms)))),
@@ -265,9 +271,10 @@ impl DeviceModel {
                 if lease_ms == 0 {
                     self.release_host();
                 } else {
+                    let l = lease_ms.min(glasses_proto::LEASE_MAX_MS);
                     self.host_owned = true;
-                    self.lease_ms = lease_ms;
-                    self.lease_expires = Some(now_ms + lease_ms as u64);
+                    self.lease_ms = l;
+                    self.lease_expires = Some(now_ms + l as u64);
                 }
                 ok(B::Empty)
             }
@@ -316,8 +323,24 @@ impl DeviceModel {
         }
     }
 
+    /// Lease expiry is decided when an event or request arrives (as in the firmware), so an event
+    /// right after expiry is acted on locally instead of being forwarded to a host that has gone.
+    fn check_lease(&mut self, now_ms: u64) {
+        if let Some(t) = self.lease_expires {
+            if now_ms >= t {
+                self.release_host();
+            }
+        }
+    }
+
+    /// The USB link went away (unplug/suspend): STANDALONE immediately.
+    pub fn host_lost(&mut self) {
+        self.release_host();
+    }
+
     /// The ownership rule (spec §5): exactly one side acts on a ring event.
     pub fn ring_input(&mut self, now_ms: u64, kind: RingKind) -> Vec<Event> {
+        self.check_lease(now_ms);
         if self.host_owned {
             return vec![Event::Ring { kind, ts_ms: now_ms as u32 }];
         }
@@ -327,6 +350,7 @@ impl DeviceModel {
     }
 
     pub fn button_input(&mut self, now_ms: u64, action: ButtonAction) -> Vec<Event> {
+        self.check_lease(now_ms);
         // Hosted: forward the raw gesture once (host maps it). Standalone: act locally.
         if self.host_owned {
             return vec![Event::Button { action, ts_ms: now_ms as u32 }];
@@ -360,10 +384,10 @@ impl DeviceModel {
     /// Periodic housekeeping: lease expiry and thermal policy.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
         let mut ev = vec![];
-        if let Some(t) = self.lease_expires {
-            if now_ms >= t {
-                self.release_host();
-            }
+        // the firmware's slow tick runs every 50 ms; expiry is also decided at event time
+        if now_ms >= self.last_slow_tick + SLOW_TICK_MS {
+            self.last_slow_tick = now_ms;
+            self.check_lease(now_ms);
         }
         let over = self.temp_x10 > self.cfg.thermal_limit_x10;
         let due = self.last_thermal_step.map_or(true, |t| now_ms - t >= self.cfg.thermal_step_ms);
@@ -390,7 +414,7 @@ mod tests {
     }
 
     fn claim(m: &mut DeviceModel, now: u64) {
-        m.handle(now, Request::HostClaim { lease_ms: 2000 });
+        m.handle(now, Request::HostClaim { lease_ms: 800 });
     }
 
     #[test]
@@ -424,11 +448,11 @@ mod tests {
         m.handle(1, Request::SetMode(Mode::Work));
         m.handle(1, Request::SetDimming(100));
         m.handle(1, Request::SetVideoFormat(VideoFormat::Sbs));
-        assert!(m.tick(1999).is_empty() && m.host_owned());
-        m.handle(1500, Request::Ping { nonce: 1 }); // renews
-        m.tick(3000);
+        assert!(m.tick(799).is_empty() && m.host_owned());
+        m.handle(500, Request::Ping { nonce: 1 }); // renews to 1300
+        m.tick(1000);
         assert!(m.host_owned());
-        m.tick(3600);
+        m.tick(1400);
         assert!(!m.host_owned());
         assert_eq!(m.mode(), Mode::Game);
         assert_eq!(m.video_setting(), VideoFormat::Auto);
@@ -436,6 +460,43 @@ mod tests {
         // events act locally again
         assert!(m.ring_input(4000, RingKind::DoubleTap).is_empty());
         assert_eq!(m.video_setting(), VideoFormat::Sbs);
+    }
+
+    #[test]
+    fn leases_are_clamped_and_a_late_ping_does_not_revive_an_expired_one() {
+        let mut m = model();
+        m.handle(0, Request::HostClaim { lease_ms: 60_000 });
+        assert!(m.tick(799).is_empty() && m.host_owned(), "a long lease is clamped, not refused");
+        m.tick(900);
+        assert!(!m.host_owned(), "clamped to 800 ms");
+        claim(&mut m, 1000);
+        m.handle(2000, Request::Ping { nonce: 1 }); // 1000 ms after the claim: already expired at 1800
+        assert!(!m.host_owned(), "a PING after expiry does not reclaim");
+    }
+
+    #[test]
+    fn usb_loss_takes_over_immediately() {
+        let mut m = model();
+        claim(&mut m, 0);
+        m.handle(1, Request::SetMode(Mode::Work));
+        m.host_lost();
+        assert!(!m.host_owned() && m.mode() == Mode::Game);
+    }
+
+    /// For an event at EVERY millisecond around the lease expiry exactly one side handles it:
+    /// forwarded (host still owns) xor acted on (firmware), never both and never neither.
+    #[test]
+    fn every_event_around_lease_expiry_is_handled_exactly_once() {
+        for t in 0..1000u64 {
+            let mut m = model();
+            claim(&mut m, 0); // expires at 800
+            let acted_before = m.local_actions.len();
+            let ev = m.ring_input(t, RingKind::Tap);
+            let forwarded = ev.len();
+            let acted = m.local_actions.len() - acted_before;
+            assert_eq!(forwarded + acted, 1, "t={t}: forwarded {forwarded}, acted {acted}");
+            assert_eq!(forwarded == 1, t < 800, "t={t}: the decision follows the lease exactly");
+        }
     }
 
     #[test]

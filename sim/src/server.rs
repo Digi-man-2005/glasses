@@ -18,6 +18,7 @@ pub struct SimHandle {
     events: broadcast::Sender<Event>,
     start: Instant,
     drop_tx: broadcast::Sender<()>,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SimHandle {
@@ -56,7 +57,7 @@ pub async fn spawn(port: u16, cfg: ModelConfig) -> std::io::Result<SimHandle> {
     let (events, _) = broadcast::channel(1024);
     let (drop_tx, _) = broadcast::channel(4);
     let start = Instant::now();
-    let h = SimHandle { addr, model: Arc::new(Mutex::new(DeviceModel::new(cfg, 0))), events, start, drop_tx };
+    let h = SimHandle { addr, model: Arc::new(Mutex::new(DeviceModel::new(cfg, 0))), events, start, drop_tx, clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)) };
     info!(%addr, "simulator listening");
 
     // housekeeping + IMU ticker
@@ -105,6 +106,16 @@ pub async fn spawn(port: u16, cfg: ModelConfig) -> std::io::Result<SimHandle> {
 }
 
 async fn serve(h: SimHandle, sock: TcpStream) {
+    use std::sync::atomic::Ordering;
+    h.clients.fetch_add(1, Ordering::SeqCst);
+    serve_inner(&h, sock).await;
+    // the last connection closing is the simulator's USB unplug: the firmware takes over at once
+    if h.clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+        h.model.lock().unwrap().host_lost();
+    }
+}
+
+async fn serve_inner(h: &SimHandle, sock: TcpStream) {
     let (mut rd, mut wr) = sock.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let writer = tokio::spawn(async move {

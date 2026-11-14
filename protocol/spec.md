@@ -111,6 +111,22 @@ The firmware is in **HOSTED** state only while it holds a valid host lease:
 | HOSTED | any | forwards as `RING_EVENT`/`BUTTON`, **never** acts | acts via mapping |
 | STANDALONE | any | acts via flash mapping | n/a |
 
+**Handover is bounded.** `HOST_CLAIM` leases are clamped to 800 ms (`LEASE_MAX_MS`) and the firmware
+checks the lease every 50 ms *and* at the moment each event or request arrives, so after a host
+vanishes STANDALONE takes over in under 1 s (measured 803 ms in the simulator); USB unplug or suspend
+takes over immediately. An expired lease is not revived by a late `PING`. The host keepalive must be at
+most half the lease (config default: lease 800 ms, keepalive 200 ms). The decision for each ring/button
+event is taken once, under the device lock: forwarded to the host XOR acted on, never both.
+
+**Boot.** STANDALONE must be usable within 3 s of power (ROM + bootloader ~0.4 s estimated, app side
+the rest). The remembered dimming and brightness are applied while the panel is still dark, then the
+panel powers on, then the video format goes to auto; BLE/ring reconnect starts afterwards and never
+blocks this.
+
+**Storage.** Calibration and settings (dimming, mappings) live in a dedicated flash partition as A/B
+records (CRC committed last), see `firmware/components/glasses_core/include/gl_store.h`. Settings are
+written 2 s after the last change; unusable stored data yields defaults and one `FAULT` (code 5).
+
 Exactly one side acts on any event. If the ring is *also* a host HID device, the host
 de-duplicates (same event kind within 60 ms across sources → second dropped) and
 prefers the glasses-forwarded source.

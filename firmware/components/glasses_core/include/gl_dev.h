@@ -26,6 +26,11 @@ enum {
 #define GL_IMU_RATE_DEFAULT 400u /* BNO086 game rotation vector: up to 400 Hz (confirm at bring-up) */
 #define GL_IMU_RATE_MAX 400u
 
+/* STANDALONE must be usable within 3 s of power. ROM + bootloader (before app_main) is estimated at
+ * ~0.4 s and must be measured at bring-up; the app-side budget is what is left. */
+#define GL_BOOT_BUDGET_MS 3000u
+#define GL_BOOT_ROM_ESTIMATE_MS 400u
+#define GL_LEASE_MAX_MS 800u /* HOST_CLAIM lease is clamped to this: takeover < 1 s with a 50 ms tick */
 #define GL_SETTINGS_COALESCE_MS 2000u
 #define GL_SETTINGS_RETRY_MS 10000u
 
@@ -65,12 +70,20 @@ struct gl_dev {
     /* settings are written lazily: GL_SETTINGS_COALESCE_MS after the last change (flash wear) */
     bool settings_dirty, store_fault, fault_reported;
     uint32_t settings_dirty_at, last_now, save_retry_at;
+    uint32_t boot_ready_ms; /* app start -> usable, set by gl_dev_start */
     uint32_t start_ms;
     uint32_t rx_bad_frames;
 };
 
+/* Bring the glasses to STANDALONE-usable: the remembered dimming and brightness are applied while the
+ * panel is still dark, THEN the panel is powered, THEN the video format is set to auto (no flash of
+ * full brightness, no waiting for a host). `now_ms` is read again at the end to record boot_ready_ms.
+ * Returns the app-side time in ms. BLE/ring reconnect starts afterwards and never blocks this. */
+uint32_t gl_dev_start(gl_dev_t *d, uint32_t (*now_ms)(void *), void *now_ctx);
 /* Write pending settings now (power-down paths). Returns 0 if nothing pending or saved. */
 int gl_dev_flush(gl_dev_t *d);
+/* The USB link went away (unplug/suspend): take over now. */
+void gl_dev_host_lost(gl_dev_t *d, uint32_t now_ms);
 void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *emit_ctx, uint32_t now_ms);
 /* Handle one REQUEST. Writes status byte + body into `resp`, sets *resp_len. */
 void gl_dev_handle(gl_dev_t *d, uint32_t now_ms, const gl_frame_t *req, uint8_t *resp, size_t *resp_len);

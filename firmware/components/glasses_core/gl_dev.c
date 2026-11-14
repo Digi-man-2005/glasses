@@ -107,6 +107,31 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
     push_brightness(d);
 }
 
+/* Lease expiry is decided at the moment an event or request arrives, not only at the next tick, so
+ * an event right after expiry is acted on locally (never forwarded to a host that has gone). */
+static void release_host(gl_dev_t *d);
+static void check_lease(gl_dev_t *d, uint32_t now) {
+    if (d->host_owned && (int32_t)(now - d->lease_expires) >= 0) release_host(d);
+}
+
+void gl_dev_host_lost(gl_dev_t *d, uint32_t now) {
+    d->last_now = now;
+    release_host(d); /* USB unplug / suspend: STANDALONE immediately, no waiting for the lease */
+}
+
+uint32_t gl_dev_start(gl_dev_t *d, uint32_t (*now_ms)(void *), void *now_ctx) {
+    uint32_t t0 = now_ms(now_ctx);
+    push_dimming(d);                     /* dimming first: the panel is still dark */
+    push_brightness(d);
+    d->drv.panel.set_power(d->drv.panel.ctx, true);
+    d->panel_on = true;
+    d->drv.bridge.set_video_format(d->drv.bridge.ctx, GL_VF_AUTO);
+    d->video_setting = GL_VF_AUTO;
+    uint32_t t1 = now_ms(now_ctx);
+    d->boot_ready_ms = t1;
+    return t1 - t0;
+}
+
 static void release_host(gl_dev_t *d) {
     bool was = d->host_owned;
     d->host_owned = false;
@@ -155,6 +180,7 @@ static void apply_local(gl_dev_t *d, uint8_t action) {
 
 void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
     d->last_now = now;
+    check_lease(d, now);
     if (kind >= GL_RING_KINDS) return;
     if (d->host_owned) { /* HOSTED: forward, never act */
         uint8_t p[5], *q = p;
@@ -168,6 +194,7 @@ void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
 
 void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {
     d->last_now = now;
+    check_lease(d, now);
     if (d->host_owned) {
         uint8_t p[5], *q = p;
         *q++ = action;
@@ -201,7 +228,7 @@ void gl_dev_tick(gl_dev_t *d, uint32_t now) {
         d->fault_reported = true;
         d->emit(d->emit_ctx, GL_EV_FAULT, fp, sizeof fp);
     }
-    if (d->host_owned && (int32_t)(now - d->lease_expires) >= 0) release_host(d);
+    check_lease(d, now);
     if (d->drv.temp.read_temp_x10) {
         int16_t t;
         if (d->drv.temp.read_temp_x10(d->drv.temp.ctx, &t) == 0) d->temp_x10 = t;
@@ -257,6 +284,7 @@ static size_t enc_info(const gl_dev_t *d, uint32_t now, uint8_t *o) {
 
 void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *resp, size_t *resp_len) {
     d->last_now = now;
+    if (req->msg != GL_MSG_HOST_CLAIM) check_lease(d, now); /* an expired lease is not renewed by a late PING */
     uint8_t *p = resp + 1;
     uint8_t st = GL_ST_OK;
     const uint8_t *a = req->payload;
@@ -339,7 +367,11 @@ void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *re
     case GL_MSG_HOST_CLAIM:
         LEN(2);
         if (r16(a) == 0) release_host(d);
-        else { d->host_owned = true; d->lease_ms = r16(a); d->lease_expires = now + r16(a); }
+        else {
+            /* clamped: takeover after a vanished host must stay under 1 s (lease + 50 ms tick) */
+            uint16_t l = r16(a) > GL_LEASE_MAX_MS ? GL_LEASE_MAX_MS : r16(a);
+            d->host_owned = true; d->lease_ms = l; d->lease_expires = now + l;
+        }
         break;
     default: st = GL_ST_UNKNOWN_MSG; break;
     }

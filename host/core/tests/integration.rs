@@ -136,8 +136,11 @@ async fn unplug_replug_does_not_crash_and_restores_mode() {
     r.sim.disconnect_clients();
     until("disconnect event", || ev.try_recv().map(|e| e.method == "device_disconnected").unwrap_or(false)).await;
     assert!(r.d.set_dimming(100).await.is_err(), "calls while unplugged must fail cleanly");
-    // reconnects on its own; sim lost host ownership meanwhile, daemon re-applies GAME
-    until("reconnected in GAME", || r.d.mode() == Mode::Game && r.sim.with_model(|m| m.host_owned() && m.mode() == Mode::Game && m.dimming() == 800)).await;
+    // the firmware took over at once (STANDALONE defaults), then the daemon reconnects, re-claims
+    // and re-applies GAME from scratch
+    until("firmware took over", || r.sim.with_model(|m| !m.host_owned() && m.dimming() == 0) || r.sim.with_model(|m| m.host_owned())).await;
+    until("reconnected in GAME", || r.d.mode() == Mode::Game && r.sim.with_model(|m| m.host_owned() && m.mode() == Mode::Game && m.dimming() == 800 && m.video_setting() == VideoFormat::Auto)).await;
+    assert_eq!(r.d.status().await["connected"], true);
     let _ = std::fs::remove_dir_all(&r.dir);
 }
 
