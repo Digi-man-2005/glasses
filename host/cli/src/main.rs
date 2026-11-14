@@ -1,7 +1,7 @@
 //! glassesctl: command-line client for glassesd's local API.
 //!
 //!   glassesctl status | mode <off|work|game> | dim <0-100> | brightness <0-100>
-//!   glassesctl video <auto|2d|sbs> | card <title> [body] [--ttl ms] | notify <text>
+//!   glassesctl video <auto|2d|sbs> [--force] | card <title> [body] [--ttl ms] | notify <text>
 //!   glassesctl clear | recentre | anchor <on|off> | calibrate | raw <method> [json]
 //!   glassesctl watch            (print events)
 //! Env: GLASSES_PORT (47810), GLASSES_TOKEN_FILE (per-user config dir `token`).
@@ -40,6 +40,7 @@ fn build(args: &[String]) -> Result<Option<(String, Value)>, String> {
         ["dim", v] => ("set_dimming".into(), json!({"permille": pct(v)?})),
         ["brightness", v] => ("set_brightness".into(), json!({"permille": pct(v)?})),
         ["video", f @ ("auto" | "2d" | "sbs")] => ("set_video_format".into(), json!({"format": if *f == "2d" { "two_d" } else { f }})),
+        ["video", f @ ("auto" | "2d" | "sbs"), "--force"] => ("set_video_format".into(), json!({"format": if *f == "2d" { "two_d" } else { f }, "force": true})),
         ["notify", t] => ("notify".into(), json!({"text": t})),
         ["clear"] => ("clear_overlay".into(), json!({})),
         ["recentre"] => ("recentre".into(), json!({})),

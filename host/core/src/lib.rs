@@ -10,5 +10,6 @@ pub mod input;
 pub mod mode;
 pub mod overlay;
 pub mod rpc;
+pub mod video;
 #[cfg(feature = "hardware")]
 pub mod usb;

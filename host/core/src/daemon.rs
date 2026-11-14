@@ -7,6 +7,7 @@ use crate::display::{mode_for, AudioController, DisplayController};
 use crate::imu::{ImuPipeline, Quat};
 use crate::input::{Action, InputEvent, InputRouter, Mapping, Source};
 use crate::mode::{ModeError, ModeManager, RendererPath, Step};
+use crate::video::{self, Mismatch};
 use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast, WorkLayout};
 use glasses_proto::calib::SyncAction;
 use glasses_proto::*;
@@ -139,6 +140,8 @@ struct State {
     ring_on_glasses: bool,
     display_warning: Option<String>,
     refresh_hz: u16,
+    mismatch_warned: bool,
+    mismatch_gen: u64,
 }
 
 pub struct Inner {
@@ -287,6 +290,7 @@ impl Daemon {
         if let Err(e) = self.on_connected(&client).await {
             warn!(error = %e, "post-connect setup failed");
         }
+        self.evaluate_mismatch();
         self.emit("device_connected", json!({"serial": serial, "firmware": format!("{}.{}.{}", client.info.fw.0, client.info.fw.1, client.info.fw.2), "panel": client.info.panel_type}));
 
         let ka = {
@@ -404,6 +408,7 @@ impl Daemon {
             Event::VideoFormatChanged { detected, width, height, hz } => {
                 self.0.state.lock().unwrap().video = (Some(detected), width, height, hz);
                 self.emit("video_format_changed", json!({"format": detected, "width": width, "height": height, "hz": hz}));
+                self.evaluate_mismatch();
                 // AUTO follows the source: keep the OS mode and compositor output in step.
                 let auto = self.0.state.lock().unwrap().video_setting == Some(VideoFormat::Auto);
                 if auto && self.mode() != Mode::Off {
@@ -471,6 +476,7 @@ impl Daemon {
         *self.0.mode_now.lock().unwrap() = target;
         self.0.anchor.store(false, Ordering::SeqCst);
         info!(from = ?prev, to = ?target, ms = started.elapsed().as_millis() as u64, "mode switched");
+        self.evaluate_mismatch();
         self.emit("mode_changed", json!({"mode": target, "previous": prev}));
         Ok(target)
     }
@@ -572,12 +578,67 @@ impl Daemon {
         }
     }
 
-    pub async fn set_video_format(&self, f: VideoFormat) -> Result<(), RpcError> {
+    /// Set the bridge format. A forced format that contradicts what the source is
+    /// sending is refused unless `force` is set (see `video`).
+    pub async fn set_video_format(&self, f: VideoFormat, force: bool) -> Result<(), RpcError> {
         let d = self.device().await?;
+        let detected = self.0.state.lock().unwrap().video.0;
+        if let Some(m) = video::check(Some(f), detected) {
+            if !force {
+                return Err(RpcError::App(format!("{} (pass force=true to override)", m.message())));
+            }
+            warn!(?m, "video format override forced despite mismatch");
+        }
         d.call(Request::SetVideoFormat(f)).await?;
         self.0.state.lock().unwrap().video_setting = Some(f);
         self.apply_display().await;
+        self.evaluate_mismatch();
         Ok(())
+    }
+
+    /// Current mismatch between the bridge setting and the detected source, if any.
+    pub fn video_mismatch(&self) -> Option<Mismatch> {
+        let st = self.0.state.lock().unwrap();
+        video::check(st.video_setting, st.video.0)
+    }
+
+    /// Warn (event + toast + log) if a mismatch outlives the grace period; announce when it clears.
+    /// Display-mode changes take a moment to be detected, so transient mismatches stay silent.
+    fn evaluate_mismatch(&self) {
+        let gen = {
+            let mut st = self.0.state.lock().unwrap();
+            st.mismatch_gen += 1;
+            st.mismatch_gen
+        };
+        let d = self.clone();
+        let grace = Duration::from_millis(self.0.cfg.device.mismatch_grace_ms);
+        tokio::spawn(async move {
+            let now = d.video_mismatch();
+            if now.is_some() {
+                tokio::time::sleep(grace).await;
+            }
+            let (current, warned) = {
+                let st = d.0.state.lock().unwrap();
+                if st.mismatch_gen != gen {
+                    return; // superseded by a newer evaluation
+                }
+                (video::check(st.video_setting, st.video.0), st.mismatch_warned)
+            };
+            match (current, warned) {
+                (Some(m), false) => {
+                    d.0.state.lock().unwrap().mismatch_warned = true;
+                    warn!(setting = ?m.setting, detected = ?m.detected, "{}", m.message());
+                    d.emit("video_mismatch", json!({"setting": m.setting, "detected": m.detected, "message": m.message()}));
+                    d.notify(m.message(), 8000);
+                }
+                (None, true) => {
+                    d.0.state.lock().unwrap().mismatch_warned = false;
+                    info!("video format mismatch resolved");
+                    d.emit("video_mismatch_cleared", json!({}));
+                }
+                _ => {}
+            }
+        });
     }
 
     pub async fn recentre(&self) -> Result<(), RpcError> {
@@ -853,7 +914,8 @@ impl Daemon {
                 "serial": d.info.serial, "firmware": format!("{}.{}.{}", d.info.fw.0, d.info.fw.1, d.info.fw.2),
                 "panel": d.info.panel_type, "panel_w": d.info.panel_w, "panel_h": d.info.panel_h,
             })),
-            "video": {"detected": st.video.0, "width": st.video.1, "height": st.video.2, "hz": st.video.3, "setting": st.video_setting, "output_sbs": drop_lock_sbs(&st)},
+            "video": {"detected": st.video.0, "width": st.video.1, "height": st.video.2, "hz": st.video.3, "setting": st.video_setting, "output_sbs": drop_lock_sbs(&st),
+                "mismatch": video::check(st.video_setting, st.video.0).map(|m| json!({"setting": m.setting, "detected": m.detected, "message": m.message(), "warned": st.mismatch_warned}))},
             "refresh_hz": st.refresh_hz,
             "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
             "display_warning": st.display_warning,

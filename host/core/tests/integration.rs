@@ -25,7 +25,7 @@ async fn rig(name: &str, start_mode: &str) -> Rig {
     let sim = spawn(0, ModelConfig { thermal_step_ms: 50, ..Default::default() }).await.unwrap();
     let dir = std::env::temp_dir().join(format!("glasses-it-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"{start_mode}\"\nkeepalive_ms = 100\nlease_ms = 600\n", dir.to_str().unwrap())).unwrap();
+    let cfg = Config::from_toml(&format!("config_dir = {:?}\n[device]\nstart_mode = \"{start_mode}\"\nkeepalive_ms = 100\nlease_ms = 600\nmismatch_grace_ms = 100\n", dir.to_str().unwrap())).unwrap();
     let display = Arc::new(FakeDisplay::new(vec![]));
     let (d, comp) = Daemon::new(cfg, Platform { display: display.clone(), audio: Arc::new(StubAudio), connector: Arc::new(TcpConnector(sim.addr.to_string())) });
     let runner = d.clone();
@@ -352,4 +352,103 @@ async fn newer_device_calibration_is_pulled_to_host_on_connect() {
     until("mirrored to host", || path.exists()).await;
     assert!(std::fs::read_to_string(&path).unwrap().contains("\"left_x\": 7"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ───────────── video format mismatch guard ─────────────
+
+async fn announce(sim: &SimHandle, d: Detected, w: u16, h: u16, hz: u16) {
+    let s = tokio::net::TcpStream::connect(sim.addr).await.unwrap();
+    let c = glassesd::device::DeviceClient::connect(s).await.unwrap();
+    c.call(Request::SimSetVideo { detected: d, width: w, height: h, hz }).await.unwrap();
+}
+
+fn saw(ev: &mut tokio::sync::broadcast::Receiver<ApiEvent>, name: &str) -> bool {
+    let mut found = false;
+    while let Ok(e) = ev.try_recv() {
+        found |= e.method == name;
+    }
+    found
+}
+
+async fn wait_event(ev: &mut tokio::sync::broadcast::Receiver<ApiEvent>, name: &str) -> ApiEvent {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        while let Ok(e) = ev.try_recv() {
+            if e.method == name {
+                return e;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never saw event {name}");
+}
+
+#[tokio::test]
+async fn forcing_sbs_on_a_2d_source_is_refused_unless_forced_then_warns_and_clears() {
+    let r = rig("mm-force", "work").await;
+    wait_mode(&r, Mode::Work).await;
+    r.d.set_mode(Mode::Game).await.unwrap(); // GAME uses AUTO: no mismatch possible
+    let mut ev = r.d.subscribe();
+    // source is 2D (simulator default)
+    let err = r.d.set_video_format(VideoFormat::Sbs, false).await.unwrap_err().to_string();
+    assert!(err.contains("half") && err.contains("force"), "{err}");
+    r.sim.with_model(|m| assert_eq!(m.video_setting(), VideoFormat::Auto, "refused request must not reach the device"));
+    assert!(r.d.status().await["video"]["mismatch"].is_null());
+
+    // explicit override is allowed, and then warned about after the grace period
+    r.d.set_video_format(VideoFormat::Sbs, true).await.unwrap();
+    r.sim.with_model(|m| assert_eq!(m.video_setting(), VideoFormat::Sbs));
+    let e = wait_event(&mut ev, "video_mismatch").await;
+    assert_eq!(e.params["setting"], "sbs");
+    assert_eq!(e.params["detected"], "two_d");
+    assert!(e.params["message"].as_str().unwrap().contains("half"));
+    let st = r.d.status().await;
+    assert_eq!(st["video"]["mismatch"]["warned"], true);
+
+    // the source starts sending SBS: the warning clears
+    announce(&r.sim, Detected::Sbs, 3840, 1080, 90).await;
+    wait_event(&mut ev, "video_mismatch_cleared").await;
+    assert!(r.d.status().await["video"]["mismatch"].is_null());
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn forcing_2d_on_an_sbs_source_is_refused_too() {
+    let r = rig("mm-2d", "off").await;
+    until("connected", || r.sim.with_model(|m| m.host_owned())).await;
+    announce(&r.sim, Detected::Sbs, 3840, 1080, 90).await;
+    until("daemon saw SBS", || r.d.video_mismatch().is_none() && r.sim.with_model(|m| m.video_detected()) == Detected::Sbs).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let err = r.d.set_video_format(VideoFormat::TwoD, false).await.unwrap_err().to_string();
+    assert!(err.contains("both eyes"), "{err}");
+    // AUTO and the matching format are always fine
+    r.d.set_video_format(VideoFormat::Auto, false).await.unwrap();
+    r.d.set_video_format(VideoFormat::Sbs, false).await.unwrap();
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn entering_work_on_a_2d_source_warns_but_auto_stays_silent() {
+    let r = rig("mm-work", "off").await; // start OFF: bridge setting is AUTO
+    let mut ev = r.d.subscribe();
+    until("connected", || r.sim.with_model(|m| m.host_owned())).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!saw(&mut ev, "video_mismatch"), "AUTO must never warn");
+    // WORK forces SBS while nothing is sending SBS yet
+    r.d.set_mode(Mode::Work).await.unwrap();
+    wait_event(&mut ev, "video_mismatch").await;
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn transient_mismatch_during_a_mode_switch_stays_silent() {
+    let r = rig("mm-transient", "off").await;
+    let mut ev = r.d.subscribe();
+    until("connected", || r.sim.with_model(|m| m.host_owned())).await;
+    r.d.set_mode(Mode::Work).await.unwrap(); // forces SBS; detection lags behind the display mode change
+    announce(&r.sim, Detected::Sbs, 3840, 1080, 60).await; // detection catches up inside the grace period
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!saw(&mut ev, "video_mismatch"), "a mismatch that resolves within the grace period must not warn");
+    assert!(r.d.status().await["video"]["mismatch"].is_null());
+    let _ = std::fs::remove_dir_all(&r.dir);
 }

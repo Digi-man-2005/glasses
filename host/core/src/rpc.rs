@@ -27,6 +27,8 @@ struct PermilleP {
 #[serde(deny_unknown_fields)]
 struct FormatP {
     format: VideoFormat,
+    #[serde(default)]
+    force: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +102,8 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         "set_dimming" => Ok(json!({"applied_permille": d.set_dimming(p::<PermilleP>(params)?.permille).await?})),
         "set_brightness" => Ok(json!({"applied_permille": d.set_brightness(p::<PermilleP>(params)?.permille).await?})),
         "set_video_format" => {
-            d.set_video_format(p::<FormatP>(params)?.format).await?;
+            let a: FormatP = p(params)?;
+            d.set_video_format(a.format, a.force).await?;
             Ok(json!({}))
         }
         "show_card" => {

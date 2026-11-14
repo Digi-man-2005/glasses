@@ -33,10 +33,13 @@ pub struct DeviceCfg {
     /// USB identity of the control device. TODO(vid-pid): placeholders, must match firmware.
     pub usb_vid: u16,
     pub usb_pid: u16,
+    /// How long a format mismatch may last (display mode changes take a moment to be
+    /// detected) before the daemon warns.
+    pub mismatch_grace_ms: u64,
 }
 impl Default for DeviceCfg {
     fn default() -> Self {
-        DeviceCfg { sim_addr: None, lease_ms: 2000, keepalive_ms: 500, start_mode: Mode::Work, edid_name: "GLASSES".into(), usb_vid: 0x303A, usb_pid: 0x4001 }
+        DeviceCfg { sim_addr: None, lease_ms: 2000, keepalive_ms: 500, start_mode: Mode::Work, edid_name: "GLASSES".into(), usb_vid: 0x303A, usb_pid: 0x4001, mismatch_grace_ms: 1500 }
     }
 }
 
