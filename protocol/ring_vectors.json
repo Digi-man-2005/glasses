@@ -1,0 +1,597 @@
+{
+  "bad_configs": [
+    {
+      "bytes": ""
+    },
+    {
+      "bytes": "000000000000"
+    },
+    {
+      "bytes": "0000000000000000"
+    },
+    {
+      "bytes": "63005802141401"
+    },
+    {
+      "bytes": "21035802141401"
+    },
+    {
+      "bytes": "2c012b01141401"
+    },
+    {
+      "bytes": "2c01d107141401"
+    },
+    {
+      "bytes": "2c015802140401"
+    },
+    {
+      "bytes": "2c015802143301"
+    },
+    {
+      "bytes": "90019001141401"
+    }
+  ],
+  "bad_events": [
+    {
+      "bytes": ""
+    },
+    {
+      "bytes": "00000000000000"
+    },
+    {
+      "bytes": "000000000000000000"
+    },
+    {
+      "bytes": "0108000000000000"
+    },
+    {
+      "bytes": "01ff000000000000"
+    }
+  ],
+  "configs": [
+    {
+      "bytes": "2c015802141401",
+      "debounce_ms": 20,
+      "double_ms": 300,
+      "flags": 1,
+      "long_ms": 600,
+      "name": "default",
+      "swipe_min_speed": 20
+    },
+    {
+      "bytes": "c800f401000a00",
+      "debounce_ms": 10,
+      "double_ms": 200,
+      "flags": 0,
+      "long_ms": 500,
+      "name": "fast",
+      "swipe_min_speed": 0
+    },
+    {
+      "bytes": "64002c01000500",
+      "debounce_ms": 5,
+      "double_ms": 100,
+      "flags": 0,
+      "long_ms": 300,
+      "name": "min",
+      "swipe_min_speed": 0
+    },
+    {
+      "bytes": "2003d007ff32ff",
+      "debounce_ms": 50,
+      "double_ms": 800,
+      "flags": 255,
+      "long_ms": 2000,
+      "name": "max",
+      "swipe_min_speed": 255
+    }
+  ],
+  "events": [
+    {
+      "arg": 0,
+      "bytes": "fa00040302010000",
+      "glasses_kind": 6,
+      "kind": 0,
+      "name": "press_down",
+      "seq": 250,
+      "ts_ms": 16909060
+    },
+    {
+      "arg": 0,
+      "bytes": "fd01080604020000",
+      "glasses_kind": 7,
+      "kind": 1,
+      "name": "press_up",
+      "seq": 253,
+      "ts_ms": 33818120
+    },
+    {
+      "arg": 0,
+      "bytes": "00020c0906030000",
+      "glasses_kind": 0,
+      "kind": 2,
+      "name": "press",
+      "seq": 0,
+      "ts_ms": 50727180
+    },
+    {
+      "arg": 0,
+      "bytes": "0303100c08040000",
+      "glasses_kind": 1,
+      "kind": 3,
+      "name": "double_press",
+      "seq": 3,
+      "ts_ms": 67636240
+    },
+    {
+      "arg": 0,
+      "bytes": "0604140f0a050000",
+      "glasses_kind": 2,
+      "kind": 4,
+      "name": "long_press_start",
+      "seq": 6,
+      "ts_ms": 84545300
+    },
+    {
+      "arg": 0,
+      "bytes": "090518120c060000",
+      "glasses_kind": 5,
+      "kind": 5,
+      "name": "long_press_release",
+      "seq": 9,
+      "ts_ms": 101454360
+    },
+    {
+      "arg": 46,
+      "bytes": "0c061c150e072e00",
+      "glasses_kind": 3,
+      "kind": 6,
+      "name": "swipe_up",
+      "seq": 12,
+      "ts_ms": 118363420
+    },
+    {
+      "arg": 47,
+      "bytes": "0f07201810082f00",
+      "glasses_kind": 4,
+      "kind": 7,
+      "name": "swipe_down",
+      "seq": 15,
+      "ts_ms": 135272480
+    }
+  ],
+  "protocol": {
+    "major": 1,
+    "minor": 0,
+    "version_bytes": "0100"
+  },
+  "timelines": [
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          200,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          220,
+          1
+        ],
+        [
+          520,
+          2
+        ]
+      ],
+      "name": "single_press",
+      "step_ms": 10,
+      "until_ms": 1000
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          160,
+          false
+        ],
+        [
+          250,
+          true
+        ],
+        [
+          310,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          180,
+          1
+        ],
+        [
+          270,
+          0
+        ],
+        [
+          330,
+          1
+        ],
+        [
+          330,
+          3
+        ]
+      ],
+      "name": "double_press",
+      "step_ms": 10,
+      "until_ms": 1000
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          1000,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          720,
+          4
+        ],
+        [
+          1020,
+          1
+        ],
+        [
+          1020,
+          5
+        ]
+      ],
+      "name": "long_press",
+      "step_ms": 10,
+      "until_ms": 1500
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          160,
+          false
+        ],
+        [
+          700,
+          true
+        ],
+        [
+          760,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          180,
+          1
+        ],
+        [
+          480,
+          2
+        ],
+        [
+          720,
+          0
+        ],
+        [
+          780,
+          1
+        ],
+        [
+          1080,
+          2
+        ]
+      ],
+      "name": "two_slow_singles",
+      "step_ms": 10,
+      "until_ms": 1500
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          160,
+          false
+        ],
+        [
+          250,
+          true
+        ],
+        [
+          1200,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          180,
+          1
+        ],
+        [
+          270,
+          0
+        ],
+        [
+          870,
+          4
+        ],
+        [
+          1220,
+          1
+        ],
+        [
+          1220,
+          5
+        ]
+      ],
+      "name": "press_then_hold_is_long",
+      "step_ms": 10,
+      "until_ms": 1800
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          105,
+          false
+        ],
+        [
+          108,
+          true
+        ],
+        [
+          112,
+          false
+        ],
+        [
+          115,
+          true
+        ],
+        [
+          300,
+          false
+        ]
+      ],
+      "events": [
+        [
+          135,
+          0
+        ],
+        [
+          320,
+          1
+        ],
+        [
+          620,
+          2
+        ]
+      ],
+      "name": "contact_bounce",
+      "step_ms": 1,
+      "until_ms": 1200
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          110,
+          false
+        ]
+      ],
+      "events": [],
+      "name": "glitch_shorter_than_debounce",
+      "step_ms": 1,
+      "until_ms": 800
+    },
+    {
+      "config": "2c015802141401",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          160,
+          false
+        ],
+        [
+          220,
+          true
+        ],
+        [
+          280,
+          false
+        ],
+        [
+          340,
+          true
+        ],
+        [
+          400,
+          false
+        ]
+      ],
+      "events": [
+        [
+          120,
+          0
+        ],
+        [
+          180,
+          1
+        ],
+        [
+          240,
+          0
+        ],
+        [
+          300,
+          1
+        ],
+        [
+          300,
+          3
+        ],
+        [
+          360,
+          0
+        ],
+        [
+          420,
+          1
+        ],
+        [
+          720,
+          2
+        ]
+      ],
+      "name": "triple_press",
+      "step_ms": 10,
+      "until_ms": 1500
+    },
+    {
+      "config": "c800f401000a00",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          140,
+          false
+        ],
+        [
+          200,
+          true
+        ],
+        [
+          240,
+          false
+        ]
+      ],
+      "events": [
+        [
+          110,
+          0
+        ],
+        [
+          150,
+          1
+        ],
+        [
+          210,
+          0
+        ],
+        [
+          250,
+          1
+        ],
+        [
+          250,
+          3
+        ]
+      ],
+      "name": "fast_config_double",
+      "step_ms": 5,
+      "until_ms": 800
+    },
+    {
+      "config": "c800f401000a00",
+      "edges": [
+        [
+          100,
+          true
+        ],
+        [
+          700,
+          false
+        ]
+      ],
+      "events": [
+        [
+          110,
+          0
+        ],
+        [
+          610,
+          4
+        ],
+        [
+          710,
+          1
+        ],
+        [
+          710,
+          5
+        ]
+      ],
+      "name": "fast_config_long",
+      "step_ms": 5,
+      "until_ms": 900
+    }
+  ],
+  "uuids": {
+    "base_tail": "3967-461d-8691-af2a818251bc",
+    "config": "f10d0003-3967-461d-8691-af2a818251bc",
+    "control": "f10d0005-3967-461d-8691-af2a818251bc",
+    "event": "f10d0002-3967-461d-8691-af2a818251bc",
+    "service": "f10d0001-3967-461d-8691-af2a818251bc",
+    "version": "f10d0004-3967-461d-8691-af2a818251bc"
+  }
+}

@@ -16,13 +16,65 @@ pub enum StandaloneAction {
 
 /// Flash-stored ring mapping (spec §9). Default per spec §5.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RingMapping(pub [StandaloneAction; 5]);
+pub struct RingMapping(pub [StandaloneAction; 8]);
 
 impl Default for RingMapping {
     fn default() -> Self {
         use StandaloneAction::*;
-        // order = RingKind discriminants: tap, double, long, swipe next, swipe prev
-        RingMapping([CycleDimming, ToggleVideo, SleepWake, BrightnessUp, BrightnessDown])
+        // order = RingKind discriminants: tap, double, long, swipe next, swipe prev, long release, press down, press up
+        RingMapping([CycleDimming, ToggleVideo, SleepWake, BrightnessUp, BrightnessDown, None, None, None])
+    }
+}
+
+impl StandaloneAction {
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+    pub fn from_id(v: u8) -> Option<StandaloneAction> {
+        use StandaloneAction::*;
+        Some(match v {
+            0 => None,
+            1 => CycleDimming,
+            2 => ToggleVideo,
+            3 => BrightnessUp,
+            4 => BrightnessDown,
+            5 => SleepWake,
+            _ => return Option::None,
+        })
+    }
+}
+
+/// The ring link as the firmware's `gl_ringlink` manages it: one bonded ring, a 60 s pairing window,
+/// sequence tracking, transient notices (mirrors firmware/components/glasses_core/gl_ringlink.c).
+#[derive(Debug, Clone, Default)]
+pub struct RingLink {
+    pub bond: Option<String>,
+    pub connected: bool,
+    pub connecting: bool,
+    pub battery: Option<u8>,
+    pub window_until: Option<u64>,
+    pub seq: Option<u8>,
+    pub lost: u32,
+    pub dropped: u32,
+}
+
+pub const PAIR_WINDOW_MS: u64 = 60_000;
+
+impl RingLink {
+    pub fn status(&self, now_ms: u64) -> RingStatus {
+        let window = self.window_until.filter(|t| now_ms < *t);
+        let (state, window_s) = match window {
+            Some(t) => (RingState::PairingOpen, ((t - now_ms + 999) / 1000) as u8),
+            None if self.connected => (RingState::Connected, 0),
+            None if self.connecting => (RingState::Connecting, 0),
+            None if self.bond.is_some() => (RingState::Searching, 0),
+            None => (RingState::None, 0),
+        };
+        RingStatus { state, battery: self.battery, reason: 0, window_s, name: self.bond.clone().unwrap_or_default() }
+    }
+
+    fn notice(&self, state: RingState, reason: u8, name: &str) -> Event {
+        Event::RingStatus(RingStatus { state, battery: self.battery, reason, window_s: 0, name: name.chars().take(16).collect() })
     }
 }
 
@@ -45,10 +97,16 @@ impl Default for ModelConfig {
 pub const DIM_STEPS: [u16; 4] = [0, 333, 666, 1000];
 const BRIGHTNESS_STEP: i32 = 100;
 const MIN_CAP: u16 = 200;
+const SLOW_TICK_MS: u64 = 50;
 
 pub struct DeviceModel {
     cfg: ModelConfig,
     pub mapping: RingMapping,
+    pub ring: RingLink,
+    /// HID fallback (simplified model: a button usage acts as press-down / press-up / press, no timing)
+    pub hid_map: Vec<(u16, u8)>,
+    pub hid_learn: Option<u8>,
+    hid_down: Vec<u16>,
     mode: Mode,
     brightness_req: u16,
     dimming: u16,
@@ -62,6 +120,8 @@ pub struct DeviceModel {
     host_owned: bool,
     lease_ms: u16,
     lease_expires: Option<u64>,
+    last_slow_tick: u64,
+    tap_fired_on_down: bool,
     pub ring_connected: bool,
     cap_permille: u16,
     last_thermal_step: Option<u64>,
@@ -81,12 +141,16 @@ impl DeviceModel {
         DeviceModel {
             cfg,
             mapping: RingMapping::default(),
+            ring: RingLink::default(),
+            hid_map: vec![],
+            hid_learn: None,
+            hid_down: vec![],
             mode: Mode::Game, // STANDALONE default
             brightness_req: 800,
             dimming: 0,
             panel_on: true,
             imu_enabled: false,
-            imu_rate: 200,
+            imu_rate: 400,
             temp_x10: 300,
             video_setting: VideoFormat::Auto,
             video_detected: Detected::TwoD,
@@ -94,6 +158,8 @@ impl DeviceModel {
             host_owned: false,
             lease_ms: 0,
             lease_expires: None,
+            last_slow_tick: 0,
+            tap_fired_on_down: false,
             ring_connected: true,
             cap_permille: 1000,
             last_thermal_step: None,
@@ -193,6 +259,9 @@ impl DeviceModel {
     /// Handle one request. Returns status, body and any events to emit.
     pub fn handle(&mut self, now_ms: u64, req: Request) -> (Status, ResponseBody, Vec<Event>) {
         use ResponseBody as B;
+        if !matches!(req, Request::HostClaim { .. }) {
+            self.check_lease(now_ms); // an expired lease is not renewed by a late PING
+        }
         let ok = |b| (Status::Ok, b, vec![]);
         match req {
             Request::GetInfo => ok(B::Info(Box::new(self.info(now_ms)))),
@@ -239,7 +308,7 @@ impl DeviceModel {
             Request::GetCalibration => ok(B::Calibration(Box::new(self.ram_calib.clone()))),
             Request::ImuEnable { enable, rate_hz } => {
                 self.imu_enabled = enable;
-                self.imu_rate = if rate_hz == 0 { 200 } else { rate_hz.min(400) };
+                self.imu_rate = if rate_hz == 0 { 400 } else { rate_hz.clamp(200, 400) };
                 ok(B::ImuRate(self.imu_rate))
             }
             Request::ImuRecentre => {
@@ -265,13 +334,60 @@ impl DeviceModel {
                 if lease_ms == 0 {
                     self.release_host();
                 } else {
+                    let l = lease_ms.min(glasses_proto::LEASE_MAX_MS);
                     self.host_owned = true;
-                    self.lease_ms = lease_ms;
-                    self.lease_expires = Some(now_ms + lease_ms as u64);
+                    self.lease_ms = l;
+                    self.lease_expires = Some(now_ms + l as u64);
                 }
                 ok(B::Empty)
             }
             Request::SimRingEvent(k) => (Status::Ok, B::Empty, self.ring_input(now_ms, k)),
+            Request::RingPairing { open } => {
+                if open {
+                    self.ring.window_until = Some(now_ms + PAIR_WINDOW_MS);
+                    let st = self.ring.status(now_ms);
+                    (Status::Ok, B::Empty, vec![Event::RingStatus(st)])
+                } else {
+                    self.ring.window_until = None;
+                    ok(B::Empty)
+                }
+            }
+            Request::RingForget => {
+                let name = self.ring.bond.take().unwrap_or_default();
+                self.ring.connected = false;
+                self.ring.connecting = false;
+                self.ring.battery = None;
+                self.ring.window_until = None;
+                self.ring.seq = None;
+                (Status::Ok, B::Empty, vec![self.ring.notice(RingState::Forgotten, 0, &name)])
+            }
+            Request::GetRing => ok(B::Ring(self.ring.status(now_ms))),
+            Request::SetRingMapping { kind, action } => match (kind < 8, StandaloneAction::from_id(action)) {
+                (true, Some(a)) => {
+                    self.mapping.0[kind as usize] = a;
+                    ok(B::Empty)
+                }
+                _ => (Status::BadArg, B::Empty, vec![]),
+            },
+            Request::GetRingMapping => ok(B::RingMapping(self.mapping.0.iter().map(|a| a.id()).collect())),
+            Request::RingLearn { target } => {
+                if target != 255 && target > 2 {
+                    return (Status::BadArg, B::Empty, vec![]);
+                }
+                self.hid_learn = if target == 255 { None } else { Some(target) };
+                ok(B::Empty)
+            }
+            Request::GetHidMap => ok(B::HidMap(self.hid_map.clone())),
+            Request::ClearHidMap => {
+                self.hid_map.clear();
+                ok(B::Empty)
+            }
+            Request::SimHidReport(bytes) => (Status::Ok, B::Empty, self.hid_report(now_ms, &bytes)),
+            Request::SimRingPacket(bytes) => match glasses_proto::ring::EventPacket::decode(&bytes) {
+                Ok(p) => (Status::Ok, B::Empty, self.ring_packet(now_ms, p)),
+                Err(_) => (Status::BadArg, B::Empty, vec![]),
+            },
+            Request::SimRingPeer { action, name } => (Status::Ok, B::Empty, self.ring_peer(now_ms, action, &name)),
             Request::SimSetTemp(t) => {
                 self.temp_x10 = t;
                 ok(B::Empty)
@@ -316,17 +432,150 @@ impl DeviceModel {
         }
     }
 
+    /// Lease expiry is decided when an event or request arrives (as in the firmware), so an event
+    /// right after expiry is acted on locally instead of being forwarded to a host that has gone.
+    fn check_lease(&mut self, now_ms: u64) {
+        if let Some(t) = self.lease_expires {
+            if now_ms >= t {
+                self.release_host();
+            }
+        }
+    }
+
+    /// The USB link went away (unplug/suspend): STANDALONE immediately.
+    pub fn host_lost(&mut self) {
+        self.release_host();
+    }
+
     /// The ownership rule (spec §5): exactly one side acts on a ring event.
     pub fn ring_input(&mut self, now_ms: u64, kind: RingKind) -> Vec<Event> {
+        self.check_lease(now_ms);
         if self.host_owned {
             return vec![Event::Ring { kind, ts_ms: now_ms as u32 }];
         }
-        let action = self.mapping.0[kind as usize];
-        self.apply_local(action);
+        // The immediate-press rule (same as the firmware): a single-press action runs on PRESS_DOWN when
+        // nothing is bound to double press or long press; the classified press that follows is swallowed.
+        match kind {
+            RingKind::PressDown => {
+                if self.tap_is_immediate() {
+                    self.tap_fired_on_down = true;
+                    self.apply_local(self.mapping.0[RingKind::Tap as usize]);
+                }
+                self.apply_local(self.mapping.0[RingKind::PressDown as usize]);
+            }
+            RingKind::Tap => {
+                if std::mem::take(&mut self.tap_fired_on_down) {
+                    return vec![];
+                }
+                self.apply_local(self.mapping.0[RingKind::Tap as usize]);
+            }
+            RingKind::DoubleTap | RingKind::LongPress => {
+                self.tap_fired_on_down = false;
+                self.apply_local(self.mapping.0[kind as usize]);
+            }
+            _ => self.apply_local(self.mapping.0[kind as usize]),
+        }
         vec![]
     }
 
+    /// One ring event packet received over BLE: drop a replayed sequence number, count lost events,
+    /// then the same ownership rule / immediate-press rule as any ring event.
+    pub fn ring_packet(&mut self, now_ms: u64, p: glasses_proto::ring::EventPacket) -> Vec<Event> {
+        if self.ring.bond.is_none() || !self.ring.connected {
+            return vec![]; // events only arrive over a bonded, connected link
+        }
+        if let Some(last) = self.ring.seq {
+            let d = p.seq.wrapping_sub(last);
+            if d == 0 || d > 128 {
+                self.ring.dropped += 1;
+                return vec![];
+            }
+            self.ring.lost += d as u32 - 1;
+        }
+        self.ring.seq = Some(p.seq);
+        self.ring_input(now_ms, p.kind.to_glasses())
+    }
+
+    /// One HID input report from a bonded remote (8 bytes keyboard, 2 bytes consumer usage).
+    pub fn hid_report(&mut self, now_ms: u64, d: &[u8]) -> Vec<Event> {
+        let mut cur: Vec<u16> = vec![];
+        if d.len() == 8 {
+            cur.extend(d[2..8].iter().filter(|k| **k > 3).map(|k| 0x0700 | *k as u16));
+        } else if d.len() == 2 {
+            let u = u16::from_le_bytes([d[0], d[1]]);
+            if u != 0 && u < 0x0400 {
+                cur.push(0x0C00 + u);
+            }
+        } else {
+            return vec![];
+        }
+        let mut out = vec![];
+        let prev = std::mem::replace(&mut self.hid_down, cur.clone());
+        for u in cur.iter().filter(|u| !prev.contains(u)) {
+            if let Some(t) = self.hid_learn.take() {
+                self.hid_map.retain(|(x, _)| x != u);
+                self.hid_map.push((*u, t));
+                let tn = ["button", "swipe up", "swipe down"][t as usize];
+                out.push(Event::RingStatus(RingStatus { state: RingState::HidLearned, battery: None, reason: 0, window_s: 0, name: format!("{u:04X}>{tn}") }));
+                continue;
+            }
+            match self.hid_map.iter().find(|(x, _)| x == u).map(|(_, t)| *t) {
+                Some(0) => out.extend(self.ring_input(now_ms, RingKind::PressDown)),
+                Some(1) => out.extend(self.ring_input(now_ms, RingKind::SwipeNext)),
+                Some(2) => out.extend(self.ring_input(now_ms, RingKind::SwipePrev)),
+                _ => {}
+            }
+        }
+        for u in prev.iter().filter(|u| !cur.contains(u)) {
+            if self.hid_map.iter().any(|(x, t)| x == u && *t == 0) {
+                out.extend(self.ring_input(now_ms, RingKind::PressUp));
+                out.extend(self.ring_input(now_ms, RingKind::Tap));
+            }
+        }
+        out
+    }
+
+    /// The remote end of the link (tests/console): 0 disconnect, 1 connect (bonded), 2 try to pair,
+    /// 3 pairing fails authentication, 4 incompatible protocol version.
+    pub fn ring_peer(&mut self, now_ms: u64, action: u8, name: &str) -> Vec<Event> {
+        match action {
+            0 => {
+                self.ring.connected = false;
+                self.ring.connecting = false;
+                self.ring.battery = None;
+                vec![]
+            }
+            1 if self.ring.bond.is_some() => {
+                self.ring.connected = true;
+                self.ring.connecting = false;
+                self.ring.seq = None; // a new link starts a new sequence
+                vec![]
+            }
+            2 => {
+                let open = self.ring.window_until.map_or(false, |t| now_ms < t);
+                if !open {
+                    return vec![self.ring.notice(RingState::PairFailed, ring_reason::WINDOW_CLOSED, name)];
+                }
+                let n: String = if name.is_empty() { "Ring".into() } else { name.chars().take(16).collect() };
+                self.ring.bond = Some(n.clone());
+                self.ring.window_until = None;
+                self.ring.connected = true;
+                self.ring.seq = None;
+                vec![self.ring.notice(RingState::Paired, 0, &n)]
+            }
+            3 => vec![self.ring.notice(RingState::PairFailed, ring_reason::AUTH_FAILED, name)],
+            4 => vec![self.ring.notice(RingState::Incompatible, ring_reason::INCOMPATIBLE, &self.ring.bond.clone().unwrap_or_default())],
+            _ => vec![],
+        }
+    }
+
+    fn tap_is_immediate(&self) -> bool {
+        let m = &self.mapping.0;
+        m[RingKind::Tap as usize] != StandaloneAction::None && m[RingKind::DoubleTap as usize] == StandaloneAction::None && m[RingKind::LongPress as usize] == StandaloneAction::None
+    }
+
     pub fn button_input(&mut self, now_ms: u64, action: ButtonAction) -> Vec<Event> {
+        self.check_lease(now_ms);
         // Hosted: forward the raw gesture once (host maps it). Standalone: act locally.
         if self.host_owned {
             return vec![Event::Button { action, ts_ms: now_ms as u32 }];
@@ -360,10 +609,16 @@ impl DeviceModel {
     /// Periodic housekeeping: lease expiry and thermal policy.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
         let mut ev = vec![];
-        if let Some(t) = self.lease_expires {
+        if let Some(t) = self.ring.window_until {
             if now_ms >= t {
-                self.release_host();
+                self.ring.window_until = None;
+                ev.push(self.ring.notice(RingState::PairFailed, ring_reason::TIMEOUT, ""));
             }
+        }
+        // the firmware's slow tick runs every 50 ms; expiry is also decided at event time
+        if now_ms >= self.last_slow_tick + SLOW_TICK_MS {
+            self.last_slow_tick = now_ms;
+            self.check_lease(now_ms);
         }
         let over = self.temp_x10 > self.cfg.thermal_limit_x10;
         let due = self.last_thermal_step.map_or(true, |t| now_ms - t >= self.cfg.thermal_step_ms);
@@ -390,7 +645,7 @@ mod tests {
     }
 
     fn claim(m: &mut DeviceModel, now: u64) {
-        m.handle(now, Request::HostClaim { lease_ms: 2000 });
+        m.handle(now, Request::HostClaim { lease_ms: 800 });
     }
 
     #[test]
@@ -424,11 +679,11 @@ mod tests {
         m.handle(1, Request::SetMode(Mode::Work));
         m.handle(1, Request::SetDimming(100));
         m.handle(1, Request::SetVideoFormat(VideoFormat::Sbs));
-        assert!(m.tick(1999).is_empty() && m.host_owned());
-        m.handle(1500, Request::Ping { nonce: 1 }); // renews
-        m.tick(3000);
+        assert!(m.tick(799).is_empty() && m.host_owned());
+        m.handle(500, Request::Ping { nonce: 1 }); // renews to 1300
+        m.tick(1000);
         assert!(m.host_owned());
-        m.tick(3600);
+        m.tick(1400);
         assert!(!m.host_owned());
         assert_eq!(m.mode(), Mode::Game);
         assert_eq!(m.video_setting(), VideoFormat::Auto);
@@ -436,6 +691,69 @@ mod tests {
         // events act locally again
         assert!(m.ring_input(4000, RingKind::DoubleTap).is_empty());
         assert_eq!(m.video_setting(), VideoFormat::Sbs);
+    }
+
+    #[test]
+    fn immediate_press_rule_in_standalone() {
+        // defaults (double + long bound): press-down does nothing, the classified press acts
+        let mut m = model();
+        m.ring_input(10, RingKind::PressDown);
+        assert_eq!(m.dimming(), 0);
+        m.ring_input(310, RingKind::Tap);
+        assert_eq!(m.dimming(), 333);
+        // double + long unbound: the press acts on press-down, the classified press is swallowed
+        let mut m = model();
+        m.mapping.0[RingKind::DoubleTap as usize] = StandaloneAction::None;
+        m.mapping.0[RingKind::LongPress as usize] = StandaloneAction::None;
+        m.ring_input(10, RingKind::PressDown);
+        assert_eq!(m.dimming(), 333);
+        m.ring_input(20, RingKind::PressUp);
+        m.ring_input(310, RingKind::Tap);
+        assert_eq!(m.dimming(), 333, "the classified press must not act twice");
+        // hosted: every kind is forwarded, nothing acted on
+        let mut m = model();
+        claim(&mut m, 0);
+        for k in [RingKind::PressDown, RingKind::PressUp, RingKind::Tap, RingKind::LongRelease] {
+            assert_eq!(m.ring_input(5, k).len(), 1);
+        }
+        assert_eq!(m.dimming(), 0);
+    }
+
+    #[test]
+    fn leases_are_clamped_and_a_late_ping_does_not_revive_an_expired_one() {
+        let mut m = model();
+        m.handle(0, Request::HostClaim { lease_ms: 60_000 });
+        assert!(m.tick(799).is_empty() && m.host_owned(), "a long lease is clamped, not refused");
+        m.tick(900);
+        assert!(!m.host_owned(), "clamped to 800 ms");
+        claim(&mut m, 1000);
+        m.handle(2000, Request::Ping { nonce: 1 }); // 1000 ms after the claim: already expired at 1800
+        assert!(!m.host_owned(), "a PING after expiry does not reclaim");
+    }
+
+    #[test]
+    fn usb_loss_takes_over_immediately() {
+        let mut m = model();
+        claim(&mut m, 0);
+        m.handle(1, Request::SetMode(Mode::Work));
+        m.host_lost();
+        assert!(!m.host_owned() && m.mode() == Mode::Game);
+    }
+
+    /// For an event at EVERY millisecond around the lease expiry exactly one side handles it:
+    /// forwarded (host still owns) xor acted on (firmware), never both and never neither.
+    #[test]
+    fn every_event_around_lease_expiry_is_handled_exactly_once() {
+        for t in 0..1000u64 {
+            let mut m = model();
+            claim(&mut m, 0); // expires at 800
+            let acted_before = m.local_actions.len();
+            let ev = m.ring_input(t, RingKind::Tap);
+            let forwarded = ev.len();
+            let acted = m.local_actions.len() - acted_before;
+            assert_eq!(forwarded + acted, 1, "t={t}: forwarded {forwarded}, acted {acted}");
+            assert_eq!(forwarded == 1, t < 800, "t={t}: the decision follows the lease exactly");
+        }
     }
 
     #[test]

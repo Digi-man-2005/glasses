@@ -62,6 +62,21 @@ static const char *str_desc[] = {
     "Glasses Orientation",/* HID interface */
 };
 
+/* Unplug or suspend: the host is gone; the firmware takes over immediately (spec §5). */
+void tud_umount_cb(void) {
+    ESP_LOGW(TAG, "usb unmounted: STANDALONE takes over now");
+    gl_lock();
+    gl_dev_host_lost(&g_dev, app_now_ms());
+    gl_unlock();
+}
+void tud_suspend_cb(bool remote_wakeup_en) {
+    (void)remote_wakeup_en;
+    ESP_LOGW(TAG, "usb suspended: STANDALONE takes over now");
+    gl_lock();
+    gl_dev_host_lost(&g_dev, app_now_ms());
+    gl_unlock();
+}
+
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
     (void)instance;
     return hid_report_desc;

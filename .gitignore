@@ -8,7 +8,14 @@ firmware/sdkconfig
 firmware/sdkconfig.old
 firmware/managed_components/
 firmware/dependencies.lock
+firmware/ring/build/
+firmware/ring/sdkconfig
+firmware/ring/sdkconfig.old
+firmware/ring/managed_components/
+firmware/ring/dependencies.lock
 firmware/test/vectors_gen.h
+common/ring_core/build-host/
+common/ring_core/test/ring_vectors_gen.h
 # Secrets and local config (the API token normally lives outside the repo; belt and braces)
 token
 *.token

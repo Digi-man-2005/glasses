@@ -39,7 +39,7 @@ pub struct DeviceCfg {
 }
 impl Default for DeviceCfg {
     fn default() -> Self {
-        DeviceCfg { sim_addr: None, lease_ms: 2000, keepalive_ms: 500, start_mode: Mode::Work, edid_name: "GLASSES".into(), usb_vid: 0x303A, usb_pid: 0x4001, mismatch_grace_ms: 1500 }
+        DeviceCfg { sim_addr: None, lease_ms: 800, keepalive_ms: 200, start_mode: Mode::Work, edid_name: "GLASSES".into(), usb_vid: 0x303A, usb_pid: 0x4001, mismatch_grace_ms: 1500 }
     }
 }
 
@@ -84,6 +84,13 @@ impl Config {
         let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
         c.work.initial_layout().map_err(|e| format!("[work]: {e}"))?;
         c.display.resolve(1920, 1080).map_err(|e| format!("[display]: {e}"))?;
+        let d = &c.device;
+        if d.lease_ms == 0 || d.lease_ms > glasses_proto::LEASE_MAX_MS {
+            return Err(format!("[device] lease_ms = {} must be 1..={}: the firmware clamps longer leases, and a lease over 800 ms would break the 1 s STANDALONE takeover", d.lease_ms, glasses_proto::LEASE_MAX_MS));
+        }
+        if d.keepalive_ms == 0 || d.keepalive_ms * 2 > d.lease_ms as u64 {
+            return Err(format!("[device] keepalive_ms = {} must be at most half of lease_ms = {} (a lost packet must not drop ownership)", d.keepalive_ms, d.lease_ms));
+        }
         if c.device.start_mode == Mode::Game {
             return Err("device.start_mode = \"game\" is not allowed (OFF -> WORK -> GAME)".into());
         }

@@ -223,6 +223,8 @@ struct State {
     video_setting: Option<VideoFormat>,
     thermal: Option<(ThermalLevel, u16, i16)>,
     ring_on_glasses: bool,
+    /// The ring link as last reported by the glasses (steady states only).
+    ring: Option<RingStatus>,
     display_warning: Option<String>,
     vrr: bool,
     display_last: Option<Value>,
@@ -276,6 +278,10 @@ pub struct OrientMsg {
 
 pub fn unix_us() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
+fn st_ring_set(inner: &Inner, r: RingStatus) {
+    inner.state.lock().unwrap().ring = Some(r);
 }
 
 /// Software part of the head-motion budget (orientation received -> frame submitted).
@@ -431,6 +437,9 @@ impl Daemon {
             st.ring_on_glasses = client.info.state.ring_connected;
         }
         self.0.router.lock().unwrap().glasses_ring_connected = client.info.state.ring_connected;
+        if let Ok(ResponseBody::Ring(r)) = client.call(Request::GetRing).await {
+            st_ring_set(&self.0, r);
+        }
 
         if let Err(e) = self.on_connected(&client).await {
             warn!(error = %e, "post-connect setup failed");
@@ -487,8 +496,13 @@ impl Daemon {
             *self.0.mode_now.lock().unwrap() = Mode::Off;
         }
         if want != Mode::Off {
-            if let Err(e) = self.set_mode(want).await {
-                warn!(error = %e, "could not enter {want:?} after connect");
+            // OFF -> GAME is not a legal transition; the way back goes through WORK
+            let path: &[Mode] = if want == Mode::Game { &[Mode::Work, Mode::Game] } else { &[Mode::Work] };
+            for m in path {
+                if let Err(e) = self.set_mode(*m).await {
+                    warn!(error = %e, "could not enter {m:?} after connect");
+                    break;
+                }
             }
         }
         Ok(())
@@ -529,6 +543,103 @@ impl Daemon {
         self.send_offsets(current.offsets).await;
     }
 
+    // ───────────────────────── ring link ─────────────────────────
+
+    /// What the user is told for a ring status ("Ring paired: <name>", ...); None = nothing to say.
+    pub fn ring_text(s: &RingStatus) -> Option<String> {
+        let why = |r: u8| match r {
+            ring_reason::TIMEOUT => "no ring found in time",
+            ring_reason::AUTH_FAILED => "authentication failed",
+            ring_reason::WINDOW_CLOSED => "pairing window is closed",
+            ring_reason::INCOMPATIBLE => "ring protocol version not supported",
+            ring_reason::BOND_LOST => "bond lost",
+            _ => "error",
+        };
+        match s.state {
+            RingState::Paired => Some(format!("Ring paired: {}", s.name)),
+            RingState::PairFailed => Some(format!("Ring pairing failed: {}", why(s.reason))),
+            RingState::Forgotten => Some("Ring forgotten".into()),
+            RingState::Incompatible => Some("Ring not supported (protocol version)".into()),
+            RingState::PairingOpen => Some(format!("Ring pairing open ({} s)", s.window_s)),
+            RingState::HidLearned => Some(format!("Remote learned: {}", s.name)),
+            RingState::HidLearnFailed => Some(format!("Remote learn failed: {}", if s.reason == ring_reason::TABLE_FULL { "the remote table is full" } else { "no key pressed in time" })),
+            _ => None,
+        }
+    }
+
+    async fn on_ring_status(&self, s: RingStatus) {
+        let steady = matches!(s.state, RingState::None | RingState::Searching | RingState::Connecting | RingState::Connected | RingState::PairingOpen);
+        if steady {
+            self.0.state.lock().unwrap().ring = Some(s.clone());
+        }
+        let text = Self::ring_text(&s);
+        if let Some(t) = &text {
+            let now = self.now_ms();
+            self.0.overlay.lock().unwrap().notify(t.clone(), 6000, now);
+            self.push_overlay();
+        }
+        self.emit("ring_status", json!({"state": s.state, "name": s.name, "reason": s.reason, "battery": s.battery, "window_s": s.window_s, "text": text}));
+        // fold the transient result into the steady picture (connected / searching / none)
+        if let Ok(d) = self.device().await {
+            if let Ok(ResponseBody::Ring(cur)) = d.call(Request::GetRing).await {
+                self.0.router.lock().unwrap().glasses_ring_connected = cur.state == RingState::Connected;
+                self.0.state.lock().unwrap().ring = Some(cur);
+            }
+        }
+    }
+
+    pub async fn get_ring(&self) -> Result<RingStatus, RpcError> {
+        match self.device().await?.call(Request::GetRing).await? {
+            ResponseBody::Ring(s) => {
+                self.0.state.lock().unwrap().ring = Some(s.clone());
+                Ok(s)
+            }
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    /// Open (or close) the 60 s window in which a new ring may bond.
+    pub async fn ring_pairing(&self, open: bool) -> Result<RingStatus, RpcError> {
+        self.device().await?.call(Request::RingPairing { open }).await?;
+        self.get_ring().await
+    }
+
+    pub async fn forget_ring(&self) -> Result<RingStatus, RpcError> {
+        self.device().await?.call(Request::RingForget).await?;
+        self.get_ring().await
+    }
+
+    pub async fn set_ring_mapping(&self, kind: u8, action: u8) -> Result<Vec<u8>, RpcError> {
+        let d = self.device().await?;
+        d.call(Request::SetRingMapping { kind, action }).await?;
+        self.get_ring_mapping().await
+    }
+
+    /// HID fallback: bind the next key pressed on a bonded remote to `target` (0 button, 1 swipe up, 2 swipe down; 255 cancels).
+    pub async fn ring_learn(&self, target: u8) -> Result<(), RpcError> {
+        self.device().await?.call(Request::RingLearn { target }).await?;
+        Ok(())
+    }
+
+    pub async fn hid_map(&self) -> Result<Vec<(u16, u8)>, RpcError> {
+        match self.device().await?.call(Request::GetHidMap).await? {
+            ResponseBody::HidMap(m) => Ok(m),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
+    pub async fn clear_hid_map(&self) -> Result<(), RpcError> {
+        self.device().await?.call(Request::ClearHidMap).await?;
+        Ok(())
+    }
+
+    pub async fn get_ring_mapping(&self) -> Result<Vec<u8>, RpcError> {
+        match self.device().await?.call(Request::GetRingMapping).await? {
+            ResponseBody::RingMapping(m) => Ok(m),
+            _ => Err(RpcError::App("unexpected response".into())),
+        }
+    }
+
     // ───────────────────────── device events ─────────────────────────
 
     async fn on_device_event(&self, e: Event) {
@@ -548,6 +659,7 @@ impl Daemon {
                     self.push_overlay();
                 }
             }
+            Event::RingStatus(s) => self.on_ring_status(s).await,
             Event::Fault { code, detail } => {
                 error!(code, detail, "device fault");
                 self.emit("fault", json!({"code": code, "detail": detail}));
@@ -873,17 +985,20 @@ impl Daemon {
             return Ok(None);
         }
         // the anchor shows a capture of the game: say what that costs the game's own input lag
-        let lag = self.content_lag_ms();
-        let note = format!("Anchor adds ~{lag} ms input lag");
+        let (lag, measured) = self.content_lag();
+        let note = format!("Anchor adds ~{lag} ms input lag{}", if measured { "" } else { " (estimated)" });
         self.notify(note.clone(), 5000);
-        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag}));
+        self.emit("anchor_notice", json!({"message": note, "content_lag_ms": lag, "estimated": !measured}));
         Ok(Some(note))
     }
 
     /// Measured capture-to-present latency (median) if the compositor has reported one, else the default.
-    fn content_lag_ms(&self) -> u32 {
+    fn content_lag(&self) -> (u32, bool) {
         let g = self.0.capture_report.lock().unwrap();
-        g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0).map(|m| m.round().max(1.0) as u32).unwrap_or(DEFAULT_CONTENT_LAG_MS)
+        match g.as_ref().and_then(|(_, v)| v["latency"]["capture_to_present_ms"]["p50"].as_f64()).filter(|m| *m > 0.0) {
+            Some(m) => (m.round().max(1.0) as u32, true),
+            None => (DEFAULT_CONTENT_LAG_MS, false),
+        }
     }
 
     pub fn subscribe_orientation(&self) -> broadcast::Receiver<OrientMsg> {
@@ -905,7 +1020,7 @@ impl Daemon {
             }
             v
         });
-        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag_ms(), "report": head})
+        json!({"on": self.0.anchor.load(Ordering::SeqCst), "content_lag_ms": self.content_lag().0, "content_lag_estimated": !self.content_lag().1, "report": head})
     }
 
     // ───────────────────────── overlay ─────────────────────────
@@ -1114,8 +1229,15 @@ impl Daemon {
         if self.calibration_input(ev.kind).await {
             return;
         }
-        let action = self.0.mapping.action(self.mode(), ev.kind);
-        self.emit("ring_event", json!({"kind": ev.kind, "source": ev.source, "action": action, "mode": self.mode()}));
+        // single-press actions run on press-down when nothing is bound to double/long press
+        let mode = self.mode();
+        let immediate = self.0.mapping.tap_is_immediate(mode);
+        let Some(kind) = self.0.router.lock().unwrap().resolve(ev.kind, immediate) else {
+            debug!(?ev, "classified press dropped: its action already ran on press-down");
+            return;
+        };
+        let action = self.0.mapping.action(mode, kind);
+        self.emit("ring_event", json!({"kind": ev.kind, "source": ev.source, "action": action, "mode": mode}));
         if let Err(e) = self.perform(action).await {
             warn!(error = %e, ?action, "input action failed");
         }
@@ -1234,6 +1356,8 @@ impl Daemon {
                 RingKind::Tap => s.toggle_axis(),
                 RingKind::DoubleTap => s.switch_eye(),
                 RingKind::LongPress => finish = true,
+                // raw edges and the long-press release are not calibration controls
+                RingKind::LongRelease | RingKind::PressDown | RingKind::PressUp => return false,
             }
             (Self::calib_view(s), s.working.clone(), finish)
         };
@@ -1346,6 +1470,7 @@ impl Daemon {
             "thermal": st.thermal.map(|(l, cap, t)| json!({"level": l, "cap_permille": cap, "temp_c": t as f32 / 10.0})),
             "display_warning": st.display_warning,
             "display": json!({"manager": self.0.display.status(), "last_change": st.display_last.clone()}),
+            "ring": st.ring.as_ref().map(|r| json!({"state": r.state, "name": r.name, "battery": r.battery, "window_s": r.window_s})),
             "anchor": self.0.anchor.load(Ordering::SeqCst),
             "anchor_latency": self.anchor_latency_json(),
             "overlay": {"cards": cards, "toasts": toasts},

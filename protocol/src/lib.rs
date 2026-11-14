@@ -2,6 +2,7 @@
 pub mod calib;
 pub mod frame;
 pub mod msg;
+pub mod ring;
 pub mod wire;
 
 pub use calib::{Calibration, EyeOffsets};

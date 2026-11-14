@@ -12,13 +12,14 @@ static int temp(void *c, int16_t *t) { (void)c; (void)t; return -1; /* no sensor
 
 static gl_calib_t stored;
 static bool have_calib;
-static uint16_t stored_dim;
+static gl_settings_t stored_set;
+static bool have_set;
 static int save_c(void *c, const gl_calib_t *x) { (void)c; stored = *x; have_calib = true; return 0; }
 static int load_c(void *c, gl_calib_t *x) { (void)c; if (!have_calib) return -1; *x = stored; return 0; }
-static int save_d(void *c, uint16_t v) { (void)c; stored_dim = v; return 0; }
-static int load_d(void *c, uint16_t *v) { (void)c; *v = stored_dim; return 0; }
+static int save_s(void *c, const gl_settings_t *x) { (void)c; stored_set = *x; have_set = true; return 0; }
+static int load_s(void *c, gl_settings_t *x) { (void)c; if (!have_set) return -1; *x = stored_set; return 0; }
 
-void gl_stub_reset(void) { memset(&stored, 0, sizeof stored); have_calib = false; stored_dim = 0; }
+void gl_stub_reset(void) { memset(&stored, 0, sizeof stored); have_calib = false; have_set = false; memset(&stored_set, 0, sizeof stored_set); }
 
 void gl_stub_drivers(gl_drivers_t *d) {
     memset(d, 0, sizeof *d);
@@ -33,6 +34,6 @@ void gl_stub_drivers(gl_drivers_t *d) {
     d->temp.read_temp_x10 = temp;
     d->store.save_calib = save_c;
     d->store.load_calib = load_c;
-    d->store.save_dimming = save_d;
-    d->store.load_dimming = load_d;
+    d->store.save_settings = save_s;
+    d->store.load_settings = load_s;
 }

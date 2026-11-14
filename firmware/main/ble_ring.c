@@ -1,12 +1,14 @@
-/* BLE peripheral: the ring pairs DIRECTLY with the glasses.
- *  - ring_event characteristic: write one byte = ring event kind (spec §6).
- *  - settings service: mode, dimming, brightness, video_format.
- * Ownership rule (spec §5): settings writes are refused while a host owns control, and
- * ring events go through gl_dev_ring_input (forwarded when hosted, acted on otherwise).
- * TODO(uuid): UUIDs are placeholders. TODO(hogp): HID-over-GATT ring input is not done;
- * only the custom ring_event characteristic is implemented. */
+/* BLE peripheral: the phone-facing settings service. (The ring itself is handled by ble_central.c: the
+ * glasses are the BLE central and connect to the ring.)
+ *
+ * Settings service F10D0101-3967-461D-8691-AF2A818251BC (project-generated UUIDs; see protocol/spec.md §9):
+ *  - mode, dimming, brightness, video_format: read always; write only in STANDALONE (ownership rule, spec §5)
+ *  - ring_state (read): GET_RING body; ring_pair (write 1/0): open/close the 60 s pairing window;
+ *    ring_forget (write any): forget the bonded ring; ring_map (write kind,action); hid_learn (write target|255)
+ * Every write needs an encrypted (bonded) link. */
 #include "ble_ring.h"
 #include "app.h"
+#include "ble_central.h"
 #include "esp_log.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
@@ -22,27 +24,19 @@ void ble_store_config_init(void);
 static const char *TAG = "ble";
 static uint8_t s_own_addr_type;
 
-#define UUID128(n) BLE_UUID128_DECLARE(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, n)
-static const ble_uuid128_t svc_settings = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x01);
-static const ble_uuid128_t chr_ring = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x02);
-static const ble_uuid128_t chr_mode = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x03);
-static const ble_uuid128_t chr_dim = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x04);
-static const ble_uuid128_t chr_bri = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x05);
-static const ble_uuid128_t chr_vf = BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x47, 0x06);
+#define SETTINGS_UUID(nn) BLE_UUID128_INIT(0xBC, 0x51, 0x82, 0x81, 0x2A, 0xAF, 0x91, 0x86, 0x1D, 0x46, 0x67, 0x39, (nn), 0x01, 0x0D, 0xF1)
+static const ble_uuid128_t svc_settings = SETTINGS_UUID(0x01);
+static const ble_uuid128_t chr_mode = SETTINGS_UUID(0x03);
+static const ble_uuid128_t chr_dim = SETTINGS_UUID(0x04);
+static const ble_uuid128_t chr_bri = SETTINGS_UUID(0x05);
+static const ble_uuid128_t chr_vf = SETTINGS_UUID(0x06);
+static const ble_uuid128_t chr_ring_state = SETTINGS_UUID(0x07);
+static const ble_uuid128_t chr_ring_pair = SETTINGS_UUID(0x08);
+static const ble_uuid128_t chr_ring_forget = SETTINGS_UUID(0x09);
+static const ble_uuid128_t chr_ring_map = SETTINGS_UUID(0x0A);
+static const ble_uuid128_t chr_hid_learn = SETTINGS_UUID(0x0B);
 
 #define ATT_ERR_HOST_OWNS 0x80
-
-static int ring_write(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
-    (void)ch; (void)ah; (void)arg;
-    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR || OS_MBUF_PKTLEN(ctxt->om) != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    uint8_t kind;
-    os_mbuf_copydata(ctxt->om, 0, 1, &kind);
-    if (kind >= GL_RING_KINDS) return BLE_ATT_ERR_UNLIKELY;
-    gl_lock();
-    gl_dev_ring_input(&g_dev, app_now_ms(), kind);
-    gl_unlock();
-    return 0;
-}
 
 /* arg = which message to use for the write (GL_MSG_SET_*), value size 1 or 2 bytes */
 static int setting_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
@@ -76,27 +70,60 @@ static int setting_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt 
     return rc;
 }
 
+/* ring link controls: they go through the same request handler the USB host uses */
+static int ring_access(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
+    (void)ch; (void)ah;
+    uint16_t msg = (uint16_t)(uintptr_t)arg;
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        uint8_t resp[GL_MAX_PAYLOAD];
+        size_t rn = 0;
+        gl_lock();
+        gl_frame_t f = {GL_KIND_REQUEST, GL_MSG_GET_RING, 0, 0, NULL};
+        gl_dev_handle(&g_dev, app_now_ms(), &f, resp, &rn);
+        gl_unlock();
+        return os_mbuf_append(ctxt->om, resp + 1, rn - 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+    uint8_t buf[2] = {0, 0};
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (len > 2) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (len) os_mbuf_copydata(ctxt->om, 0, len, buf);
+    uint8_t resp[8];
+    size_t rn;
+    gl_frame_t f = {GL_KIND_REQUEST, msg, 0, msg == GL_MSG_RING_FORGET ? 0 : len, buf};
+    gl_lock();
+    gl_dev_handle(&g_dev, app_now_ms(), &f, resp, &rn);
+    gl_unlock();
+    return resp[0] == GL_ST_OK ? 0 : (resp[0] == GL_ST_BAD_LENGTH ? BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN : BLE_ATT_ERR_UNLIKELY);
+}
+
+#define RW (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
+#define WO (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC)
 static const struct ble_gatt_svc_def gatt_svcs[] = {
     {.type = BLE_GATT_SVC_TYPE_PRIMARY,
      .uuid = &svc_settings.u,
      .characteristics = (struct ble_gatt_chr_def[]){
-         {.uuid = &chr_ring.u, .access_cb = ring_write, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC},
-         {.uuid = &chr_mode.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_MODE, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
-         {.uuid = &chr_dim.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_DIMMING, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
-         {.uuid = &chr_bri.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_BRIGHTNESS, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
-         {.uuid = &chr_vf.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_VIDEO_FORMAT, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
+         {.uuid = &chr_mode.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_MODE, .flags = RW},
+         {.uuid = &chr_dim.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_DIMMING, .flags = RW},
+         {.uuid = &chr_bri.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_BRIGHTNESS, .flags = RW},
+         {.uuid = &chr_vf.u, .access_cb = setting_access, .arg = (void *)(uintptr_t)GL_MSG_SET_VIDEO_FORMAT, .flags = RW},
+         {.uuid = &chr_ring_state.u, .access_cb = ring_access, .arg = (void *)(uintptr_t)GL_MSG_GET_RING, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
+         {.uuid = &chr_ring_pair.u, .access_cb = ring_access, .arg = (void *)(uintptr_t)GL_MSG_RING_PAIRING, .flags = WO},
+         {.uuid = &chr_ring_forget.u, .access_cb = ring_access, .arg = (void *)(uintptr_t)GL_MSG_RING_FORGET, .flags = WO},
+         {.uuid = &chr_ring_map.u, .access_cb = ring_access, .arg = (void *)(uintptr_t)GL_MSG_SET_RING_MAPPING, .flags = WO},
+         {.uuid = &chr_hid_learn.u, .access_cb = ring_access, .arg = (void *)(uintptr_t)GL_MSG_RING_LEARN, .flags = WO},
          {0}}},
     {0}};
 
 static void advertise(void);
 
+/* phone connections only: the ring is handled by ble_central.c */
 static int gap_event(struct ble_gap_event *ev, void *arg) {
     (void)arg;
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
-        ESP_LOGI(TAG, "connect status=%d", ev->connect.status);
+        ESP_LOGI(TAG, "phone connect status=%d", ev->connect.status);
         if (ev->connect.status == 0) {
-            gl_lock(); g_dev.ring_connected = true; gl_unlock();
             struct ble_gap_conn_desc d;
             if (ble_gap_conn_find(ev->connect.conn_handle, &d) == 0 && !d.sec_state.encrypted) ble_gap_security_initiate(ev->connect.conn_handle);
         } else {
@@ -104,13 +131,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
-        gl_lock(); g_dev.ring_connected = false; gl_unlock();
-        advertise(); /* a bonded ring reconnects on its own */
-        break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
         advertise();
         break;
-    case BLE_GAP_EVENT_REPEAT_PAIRING: { /* peer lost its bond: replace ours */
+    case BLE_GAP_EVENT_REPEAT_PAIRING: { /* the phone lost its bond: replace ours */
         struct ble_gap_conn_desc d;
         ble_gap_conn_find(ev->repeat_pairing.conn_handle, &d);
         ble_store_util_delete_peer(&d.peer_id_addr);
@@ -138,9 +162,20 @@ static void advertise(void) {
     if (rc != 0 && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "adv start rc=%d", rc);
 }
 
+/* ble_central_poll runs inside the NimBLE host task (its state is not shared with other tasks) */
+static struct ble_npl_callout s_poll;
+static void poll_cb(struct ble_npl_event *ev) {
+    (void)ev;
+    ble_central_poll();
+    ble_npl_callout_reset(&s_poll, ble_npl_time_ms_to_ticks32(200));
+}
+
 static void on_sync(void) {
     ble_hs_id_infer_auto(0, &s_own_addr_type);
     advertise();
+    ble_central_start();
+    ble_npl_callout_init(&s_poll, nimble_port_get_dflt_eventq(), poll_cb, NULL);
+    ble_npl_callout_reset(&s_poll, ble_npl_time_ms_to_ticks32(200));
 }
 
 static void host_task(void *p) {
@@ -154,8 +189,8 @@ esp_err_t ble_ring_init(void) {
     if (e != ESP_OK) return e;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.sm_bonding = 1;
-    ble_hs_cfg.sm_sc = 1;
-    ble_hs_cfg.sm_mitm = 0; /* ring has no display; just-works pairing, bonded */
+    ble_hs_cfg.sm_sc = 1;   /* LE Secure Connections; legacy pairing is compiled out (sdkconfig.defaults) */
+    ble_hs_cfg.sm_mitm = 0; /* the ring has no display: Just Works, bonded, only inside the pairing window */
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_svc_gap_init();

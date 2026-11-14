@@ -38,7 +38,7 @@ jobs:
             exit 0
           fi
           cat changed.txt
-          if grep -qE '^(firmware/|protocol/|tools/gen_c_vectors\.py|\.github/workflows/ci\.yml)' changed.txt; then
+          if grep -qE '^(firmware/|common/|protocol/|tools/gen_c_.*vectors\.py|\.github/workflows/ci\.yml)' changed.txt; then
             echo "firmware=true" >> "$GITHUB_OUTPUT"
           else
             echo "firmware=false" >> "$GITHUB_OUTPUT"
@@ -133,4 +133,24 @@ jobs:
         run: |
           . $IDF_PATH/export.sh
           idf.py set-target esp32s3
+          idf.py build
+
+  ring-build:
+    name: ring stand-in firmware (${{ matrix.target }}, ESP-IDF 5.3)
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.3.2
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s3, esp32c3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        working-directory: firmware/ring
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target ${{ matrix.target }}
           idf.py build

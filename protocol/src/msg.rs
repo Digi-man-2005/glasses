@@ -22,7 +22,18 @@ macro_rules! u8_enum {
 u8_enum!(Mode { Off = 0, Work = 1, Game = 2 });
 u8_enum!(VideoFormat { Auto = 0, TwoD = 1, Sbs = 2 });
 u8_enum!(Detected { None = 0, TwoD = 1, Sbs = 2 });
-u8_enum!(RingKind { Tap = 0, DoubleTap = 1, LongPress = 2, SwipeNext = 3, SwipePrev = 4 });
+u8_enum!(RingKind { Tap = 0, DoubleTap = 1, LongPress = 2, SwipeNext = 3, SwipePrev = 4, LongRelease = 5, PressDown = 6, PressUp = 7 });
+u8_enum!(RingState { None = 0, Searching = 1, Connecting = 2, Connected = 3, PairingOpen = 4, Paired = 5, PairFailed = 6, Forgotten = 7, Incompatible = 8, HidLearned = 9, HidLearnFailed = 10 });
+/// Why a pairing/link attempt failed (RING_STATUS `reason`).
+pub mod ring_reason {
+    pub const NONE: u8 = 0;
+    pub const TIMEOUT: u8 = 1;
+    pub const AUTH_FAILED: u8 = 2;
+    pub const WINDOW_CLOSED: u8 = 3;
+    pub const INCOMPATIBLE: u8 = 4;
+    pub const BOND_LOST: u8 = 5;
+    pub const TABLE_FULL: u8 = 6;
+}
 u8_enum!(ButtonAction { Press = 0, Release = 1, Click = 2, Double = 3, Long = 4 });
 u8_enum!(ThermalLevel { Clear = 0, Reduced = 1, Critical = 2 });
 
@@ -84,6 +95,14 @@ pub mod id {
     pub const SET_CALIBRATION: u16 = 0x000D;
     pub const SAVE_CALIBRATION: u16 = 0x000E;
     pub const HOST_CLAIM: u16 = 0x000F;
+    pub const RING_PAIRING: u16 = 0x0010;
+    pub const RING_FORGET: u16 = 0x0011;
+    pub const GET_RING: u16 = 0x0012;
+    pub const SET_RING_MAPPING: u16 = 0x0013;
+    pub const GET_RING_MAPPING: u16 = 0x0014;
+    pub const RING_LEARN: u16 = 0x0015;
+    pub const GET_HID_MAP: u16 = 0x0016;
+    pub const CLEAR_HID_MAP: u16 = 0x0017;
 
     pub const EV_BUTTON: u16 = 0x0101;
     pub const EV_THERMAL: u16 = 0x0102;
@@ -91,11 +110,43 @@ pub mod id {
     pub const EV_VIDEO_FORMAT: u16 = 0x0104;
     pub const EV_RING: u16 = 0x0105;
     pub const EV_IMU_SAMPLE: u16 = 0x0106;
+    pub const EV_RING_STATUS: u16 = 0x0107;
 
     pub const SIM_RING_EVENT: u16 = 0x7F01;
     pub const SIM_SET_TEMP: u16 = 0x7F02;
     pub const SIM_SET_VIDEO: u16 = 0x7F03;
     pub const SIM_LEASE_EXPIRE: u16 = 0x7F04;
+    pub const SIM_RING_PACKET: u16 = 0x7F05;
+    pub const SIM_RING_PEER: u16 = 0x7F06;
+    pub const SIM_HID_REPORT: u16 = 0x7F07;
+}
+
+/// The ring link as the glasses see it (GET_RING response and RING_STATUS event body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingStatus {
+    pub state: RingState,
+    /// percent; None = unknown
+    pub battery: Option<u8>,
+    pub reason: u8,
+    /// seconds left of the pairing window (0 = closed)
+    pub window_s: u8,
+    /// name of the bonded/pairing ring ("" = none)
+    pub name: String,
+}
+
+impl RingStatus {
+    pub fn encode(&self, w: &mut Wr) {
+        w.u8(self.state as u8);
+        w.u8(self.battery.unwrap_or(255));
+        w.u8(self.reason);
+        w.u8(self.window_s);
+        w.str(&self.name);
+    }
+    pub fn decode(r: &mut Rd) -> Result<RingStatus, WireError> {
+        let state = RingState::from_u8(r.u8()?)?;
+        let b = r.u8()?;
+        Ok(RingStatus { state, battery: (b != 255).then_some(b), reason: r.u8()?, window_s: r.u8()?, name: r.str()? })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,11 +210,28 @@ pub enum Request {
     SetCalibration(Calibration),
     SaveCalibration,
     HostClaim { lease_ms: u16 },
-    // simulator-only
+    /// Open (true) or close (false) the 60 s window in which a new ring may bond.
+    RingPairing { open: bool },
+    /// Forget the bonded ring.
+    RingForget,
+    GetRing,
+    /// kind: RING_EVENT kind 0..7, action: firmware action id (0 none, 1 cycle dimming, 2 toggle video, 3 brightness up, 4 brightness down, 5 sleep/wake)
+    SetRingMapping { kind: u8, action: u8 },
+    GetRingMapping,
+    /// HID fallback learn mode: target 0 button, 1 swipe up, 2 swipe down; 255 cancels.
+    RingLearn { target: u8 },
+    GetHidMap,
+    ClearHidMap,
     SimRingEvent(RingKind),
     SimSetTemp(i16),
     SimSetVideo { detected: Detected, width: u16, height: u16, hz: u16 },
     SimLeaseExpire,
+    /// A raw ring event packet (ring.md §2) as if it arrived over BLE from the bonded ring.
+    SimRingPacket(Vec<u8>),
+    /// peer actions: 0 disconnect, 1 connect (bonded), 2 try to pair, 3 pairing fails authentication, 4 incompatible version
+    SimRingPeer { action: u8, name: String },
+    /// An input report from a bonded HID remote (8 bytes keyboard / 2 bytes consumer usage).
+    SimHidReport(Vec<u8>),
 }
 
 impl Request {
@@ -189,13 +257,36 @@ impl Request {
             Request::SimSetTemp(_) => SIM_SET_TEMP,
             Request::SimSetVideo { .. } => SIM_SET_VIDEO,
             Request::SimLeaseExpire => SIM_LEASE_EXPIRE,
+            Request::RingPairing { .. } => RING_PAIRING,
+            Request::RingForget => RING_FORGET,
+            Request::GetRing => GET_RING,
+            Request::SetRingMapping { .. } => SET_RING_MAPPING,
+            Request::GetRingMapping => GET_RING_MAPPING,
+            Request::RingLearn { .. } => RING_LEARN,
+            Request::GetHidMap => GET_HID_MAP,
+            Request::ClearHidMap => CLEAR_HID_MAP,
+            Request::SimHidReport(_) => SIM_HID_REPORT,
+            Request::SimRingPacket(_) => SIM_RING_PACKET,
+            Request::SimRingPeer { .. } => SIM_RING_PEER,
         }
     }
 
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut w = Wr::new();
         match self {
-            Request::GetInfo | Request::GetCalibration | Request::ImuRecentre | Request::SaveCalibration | Request::SimLeaseExpire => {}
+            Request::GetInfo | Request::GetCalibration | Request::ImuRecentre | Request::SaveCalibration | Request::SimLeaseExpire | Request::RingForget | Request::GetRing | Request::GetRingMapping | Request::GetHidMap | Request::ClearHidMap => {}
+            Request::RingLearn { target } => w.u8(*target),
+            Request::SimHidReport(b) => return b.clone(),
+            Request::RingPairing { open } => w.u8(*open as u8),
+            Request::SetRingMapping { kind, action } => {
+                w.u8(*kind);
+                w.u8(*action);
+            }
+            Request::SimRingPacket(b) => return b.clone(),
+            Request::SimRingPeer { action, name } => {
+                w.u8(*action);
+                w.str(name);
+            }
             Request::Ping { nonce } => w.u32(*nonce),
             Request::SetMode(m) => w.u8(*m as u8),
             Request::SetBrightness(v) | Request::SetDimming(v) | Request::SetRefreshHint(v) => w.u16(*v),
@@ -248,6 +339,17 @@ impl Request {
             SIM_SET_TEMP => Request::SimSetTemp(r.i16()?),
             SIM_SET_VIDEO => Request::SimSetVideo { detected: Detected::from_u8(r.u8()?)?, width: r.u16()?, height: r.u16()?, hz: r.u16()? },
             SIM_LEASE_EXPIRE => Request::SimLeaseExpire,
+            RING_PAIRING => Request::RingPairing { open: r.u8()? != 0 },
+            RING_FORGET => Request::RingForget,
+            GET_RING => Request::GetRing,
+            SET_RING_MAPPING => Request::SetRingMapping { kind: r.u8()?, action: r.u8()? },
+            GET_RING_MAPPING => Request::GetRingMapping,
+            RING_LEARN => Request::RingLearn { target: r.u8()? },
+            GET_HID_MAP => Request::GetHidMap,
+            CLEAR_HID_MAP => Request::ClearHidMap,
+            SIM_HID_REPORT => return Ok(Some(Request::SimHidReport(p.to_vec()))),
+            SIM_RING_PACKET => return Ok(Some(Request::SimRingPacket(p.to_vec()))),
+            SIM_RING_PEER => Request::SimRingPeer { action: r.u8()?, name: r.str()? },
             _ => return Ok(None),
         };
         r.finish()?;
@@ -269,6 +371,11 @@ pub enum ResponseBody {
     Accepted(bool),
     Calibration(Box<Calibration>),
     ImuRate(u16),
+    Ring(RingStatus),
+    /// action id per RING_EVENT kind, index = kind
+    RingMapping(Vec<u8>),
+    /// learned HID usages: (usage, target)
+    HidMap(Vec<(u16, u8)>),
 }
 
 pub fn encode_response(msg: u16, seq: u16, status: Status, body: &ResponseBody) -> Frame {
@@ -284,6 +391,20 @@ pub fn encode_response(msg: u16, seq: u16, status: Status, body: &ResponseBody) 
             }
             ResponseBody::Applied(v) | ResponseBody::ImuRate(v) => w.u16(*v),
             ResponseBody::Accepted(a) => w.u8(*a as u8),
+            ResponseBody::Ring(s) => s.encode(&mut w),
+            ResponseBody::HidMap(m) => {
+                w.u8(m.len() as u8);
+                for (u, t) in m {
+                    w.u16(*u);
+                    w.u8(*t);
+                }
+            }
+            ResponseBody::RingMapping(m) => {
+                w.u8(m.len() as u8);
+                for a in m {
+                    w.u8(*a);
+                }
+            }
             ResponseBody::Calibration(c) => {
                 let mut v = w.into_vec();
                 v.extend(c.encode());
@@ -309,6 +430,23 @@ pub fn decode_response(msg: u16, p: &[u8]) -> Result<(Status, ResponseBody), Wir
         SET_REFRESH_HINT => ResponseBody::Accepted(r.u8()? != 0),
         GET_CALIBRATION => return Ok((status, ResponseBody::Calibration(Box::new(Calibration::decode(&p[1..])?)))),
         IMU_ENABLE => ResponseBody::ImuRate(r.u16()?),
+        GET_RING => ResponseBody::Ring(RingStatus::decode(&mut r)?),
+        GET_HID_MAP => {
+            let n = r.u8()? as usize;
+            let mut m = Vec::with_capacity(n);
+            for _ in 0..n {
+                m.push((r.u16()?, r.u8()?));
+            }
+            ResponseBody::HidMap(m)
+        }
+        GET_RING_MAPPING => {
+            let n = r.u8()? as usize;
+            let mut m = Vec::with_capacity(n);
+            for _ in 0..n {
+                m.push(r.u8()?);
+            }
+            ResponseBody::RingMapping(m)
+        }
         _ => ResponseBody::Empty,
     };
     r.finish()?;
@@ -410,6 +548,7 @@ pub enum Event {
     VideoFormatChanged { detected: Detected, width: u16, height: u16, hz: u16 },
     Ring { kind: RingKind, ts_ms: u32 },
     ImuSample(ImuSample),
+    RingStatus(RingStatus),
 }
 
 impl Event {
@@ -444,6 +583,10 @@ impl Event {
                 w.u32(*ts_ms);
                 id::EV_RING
             }
+            Event::RingStatus(s) => {
+                s.encode(&mut w);
+                id::EV_RING_STATUS
+            }
             Event::ImuSample(s) => {
                 return Frame { kind: Kind::Event, msg: id::EV_IMU_SAMPLE, seq, payload: s.encode_report()[1..].to_vec() };
             }
@@ -460,6 +603,7 @@ impl Event {
             id::EV_FAULT => Event::Fault { code: r.u16()?, detail: r.u32()? },
             id::EV_VIDEO_FORMAT => Event::VideoFormatChanged { detected: Detected::from_u8(r.u8()?)?, width: r.u16()?, height: r.u16()?, hz: r.u16()? },
             id::EV_RING => Event::Ring { kind: RingKind::from_u8(r.u8()?)?, ts_ms: r.u32()? },
+            id::EV_RING_STATUS => Event::RingStatus(RingStatus::decode(&mut r)?),
             id::EV_IMU_SAMPLE => {
                 let mut b = vec![1u8];
                 b.extend_from_slice(p);
@@ -498,6 +642,17 @@ mod tests {
             Request::SimSetTemp(471),
             Request::SimSetVideo { detected: Detected::Sbs, width: 3840, height: 1080, hz: 90 },
             Request::SimLeaseExpire,
+            Request::RingPairing { open: true },
+            Request::RingForget,
+            Request::GetRing,
+            Request::SetRingMapping { kind: 6, action: 5 },
+            Request::GetRingMapping,
+            Request::SimRingPacket(vec![1, 2, 3, 0, 0, 0, 0, 0]),
+            Request::SimRingPeer { action: 2, name: "Ring-7".into() },
+            Request::RingLearn { target: 1 },
+            Request::GetHidMap,
+            Request::ClearHidMap,
+            Request::SimHidReport(vec![0xCD, 0x00]),
         ]
     }
 
@@ -558,6 +713,11 @@ mod tests {
             (id::GET_CALIBRATION, ResponseBody::Calibration(Box::new(Calibration::default()))),
             (id::IMU_ENABLE, ResponseBody::ImuRate(200)),
             (id::SET_MODE, ResponseBody::Empty),
+            (id::GET_RING, ResponseBody::Ring(RingStatus { state: RingState::Connected, battery: Some(87), reason: 0, window_s: 0, name: "Ring-7".into() })),
+            (id::GET_RING, ResponseBody::Ring(RingStatus { state: RingState::None, battery: None, reason: 0, window_s: 0, name: String::new() })),
+            (id::GET_RING_MAPPING, ResponseBody::RingMapping(vec![1, 2, 5, 3, 4, 0, 0, 0])),
+            (id::GET_HID_MAP, ResponseBody::HidMap(vec![(0x0CCD, 0), (0x0CE9, 1)])),
+            (id::GET_HID_MAP, ResponseBody::HidMap(vec![])),
         ];
         for (m, b) in cases {
             let f = encode_response(m, 1, Status::Ok, &b);
@@ -576,6 +736,8 @@ mod tests {
             Event::VideoFormatChanged { detected: Detected::TwoD, width: 1920, height: 1080, hz: 120 },
             Event::Ring { kind: RingKind::DoubleTap, ts_ms: 5 },
             Event::ImuSample(ImuSample::from_quat([1.0, 0.0, 0.0, 0.0], 100, 3, 7)),
+            Event::RingStatus(RingStatus { state: RingState::Paired, battery: Some(64), reason: 0, window_s: 0, name: "Ring-7".into() }),
+            Event::RingStatus(RingStatus { state: RingState::PairFailed, battery: None, reason: ring_reason::AUTH_FAILED, window_s: 41, name: String::new() }),
         ];
         for e in evs {
             let f = e.to_frame(1);
@@ -600,3 +762,7 @@ mod tests {
         assert_eq!(ButtonAction::Press.as_ring_kind(), None);
     }
 }
+
+/// `HOST_CLAIM` leases are clamped to this by the firmware: with its 50 ms housekeeping tick a
+/// vanished host is replaced by STANDALONE in well under 1 s (spec §5).
+pub const LEASE_MAX_MS: u16 = 800;

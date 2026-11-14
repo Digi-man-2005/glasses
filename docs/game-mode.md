@@ -1,4 +1,20 @@
-# GAME mode (design proposal, needs approval before code)
+# GAME mode
+
+## For players (read this first)
+* **Normal GAME mode needs nothing from your game.** The glasses show the game's signal directly,
+  with 0 ms added. Exclusive full-screen is fine there.
+* **The optional 3DoF anchor (room-fixed virtual screen) needs the game in *borderless windowed*
+  mode** (some games call it "windowed fullscreen"), because the anchor works by capturing the game's
+  window or display. **Exclusive full-screen games cannot be anchored**: the capture is blank or
+  refused. Switch the game to borderless windowed, then `glassesctl source 0 display:N` (or the
+  window) and `glassesctl anchor on`.
+* Turning the anchor on shows "Anchor adds ~N ms input lag"; with "(estimated)" until a real
+  measurement exists. Turn it off to get the 0 ms path back.
+* The head-tracking budget (< 8 ms) depends on the glasses streaming orientation at 200 Hz or
+  faster. The firmware streams at 400 Hz by default and never below 200 Hz. The BNO086's game
+  rotation vector is specified up to 400 Hz; confirm the real rate in `docs/bringup.md`.
+
+# Design and measurements
 
 ## What exists
 * WORK<->GAME switching: bypass/passthrough renderer, refresh (default 90 Hz, optional VRR),

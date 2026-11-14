@@ -7,7 +7,7 @@ values; those live behind firmware driver interfaces (`TODO(datasheet)`).
 Two interfaces:
 
 1. **Device protocol** — host ⇄ ESP32-S3 over USB CDC (TCP in the simulator).
-2. **Orientation HID report** — ESP32-S3 → host, 200 Hz, only while enabled.
+2. **Orientation HID report** — ESP32-S3 → host, 400 Hz by default (never below 200 Hz), only while enabled.
 
 The host JSON-RPC API is in `/protocol/api.md`. The ring BLE GATT service is in §9.
 
@@ -52,7 +52,7 @@ Response payload = `status u8` + body (body only when status = 0). Host timeout 
 | 0x0008 | `SET_REFRESH_HINT` | `hz u16` | `accepted u8` |
 | 0x0009 | `SET_EYE_OFFSETS` | `lx,ly,rx,ry i16` px | — |
 | 0x000A | `GET_CALIBRATION` | — | calibration blob §4 |
-| 0x000B | `IMU_ENABLE` | `enable u8, rate_hz u16` (0 = 200) | `actual_rate_hz u16` |
+| 0x000B | `IMU_ENABLE` | `enable u8, rate_hz u16` (0 = 400; clamped to 200..=400) | `actual_rate_hz u16` |
 | 0x000C | `IMU_RECENTRE` | — | — |
 | 0x000D | `SET_CALIBRATION` | blob §4 | — (RAM only) |
 | 0x000E | `SAVE_CALIBRATION` | — | — (commit to flash) |
@@ -111,6 +111,22 @@ The firmware is in **HOSTED** state only while it holds a valid host lease:
 | HOSTED | any | forwards as `RING_EVENT`/`BUTTON`, **never** acts | acts via mapping |
 | STANDALONE | any | acts via flash mapping | n/a |
 
+**Handover is bounded.** `HOST_CLAIM` leases are clamped to 800 ms (`LEASE_MAX_MS`) and the firmware
+checks the lease every 50 ms *and* at the moment each event or request arrives, so after a host
+vanishes STANDALONE takes over in under 1 s (measured 803 ms in the simulator); USB unplug or suspend
+takes over immediately. An expired lease is not revived by a late `PING`. The host keepalive must be at
+most half the lease (config default: lease 800 ms, keepalive 200 ms). The decision for each ring/button
+event is taken once, under the device lock: forwarded to the host XOR acted on, never both.
+
+**Boot.** STANDALONE must be usable within 3 s of power (ROM + bootloader ~0.4 s estimated, app side
+the rest). The remembered dimming and brightness are applied while the panel is still dark, then the
+panel powers on, then the video format goes to auto; BLE/ring reconnect starts afterwards and never
+blocks this.
+
+**Storage.** Calibration and settings (dimming, mappings) live in a dedicated flash partition as A/B
+records (CRC committed last), see `firmware/components/glasses_core/include/gl_store.h`. Settings are
+written 2 s after the last change; unusable stored data yields defaults and one `FAULT` (code 5).
+
 Exactly one side acts on any event. If the ring is *also* a host HID device, the host
 de-duplicates (same event kind within 60 ms across sources → second dropped) and
 prefers the glasses-forwarded source.
@@ -128,7 +144,7 @@ No 3DoF anchor without a host.
 | 0x0102 | `THERMAL_WARNING` | `temp_c_x10 i16, level u8 (0 clear,1 reduced,2 critical), cap_permille u16` |
 | 0x0103 | `FAULT` | `code u16, detail u32` (1 panel,2 bridge,3 dimmer,4 imu,5 flash,6 wdt) |
 | 0x0104 | `VIDEO_FORMAT_CHANGED` | `detected u8, width u16, height u16, hz u16` |
-| 0x0105 | `RING_EVENT` | `kind u8, ts_ms u32` — kinds: 0 tap,1 double tap,2 long press,3 swipe next,4 swipe prev |
+| 0x0105 | `RING_EVENT` | `kind u8, ts_ms u32` — kinds: 0 tap,1 double tap,2 long press,3 swipe next,4 swipe prev, 5 long press release, 6 press down, 7 press up (5-7 added in 1.1, hosts ignore unknown kinds). See `ring.md` |
 | 0x0106 | `IMU_SAMPLE` (**simulator only**) | same body as HID report |
 
 Button→ring-kind mapping in firmware: click = tap, double = double tap, long = long press.
@@ -140,7 +156,7 @@ lifted with 3 °C hysteresis.
 
 ## 7. Orientation HID report
 
-Separate HID interface, Report ID 1, 200 Hz while `IMU_ENABLE(1)`:
+Separate HID interface, Report ID 1, 400 Hz (200..=400, see IMU_ENABLE) while `IMU_ENABLE(1)`:
 `id u8=1 | qw,qx,qy,qz i16 (value/32767) | ts_us u16 (wrapping) | accuracy u8 | seq u8`
 (13 bytes). BNO086 game rotation vector (no magnetometer). Frame: +X right, +Y up, +Z
 toward wearer; mounting rotation is a host config constant. Host renormalises, applies
@@ -159,17 +175,31 @@ inject ring event, simulate console mode) are answered `ERR_UNKNOWN_MSG` by real
 | 0x7F03 | `SIM_SET_VIDEO` | `detected u8, width u16, height u16, hz u16` |
 | 0x7F04 | `SIM_LEASE_EXPIRE` | — (force STANDALONE now) |
 
-## 9. BLE ring GATT (firmware)
+## 9. BLE (firmware)
 
-Custom service for the ring *and* a settings service for phones/ring apps; UUIDs are
-placeholders until allocated (`TODO(uuid)`).
+The glasses are the BLE **central** for the ring and the **peripheral** for a phone settings app.
 
-- **Settings service**: mode `u8`, dimming `u16`, brightness `u16`, video_format `u8`
-  (read/notify always; write only in STANDALONE). Writes obey the ownership rule: while
-  HOSTED they are rejected with an application ATT error (0x80) because the host owns
-  control; there is no write-forwarding in v1.
-- **Ring input**: the firmware accepts the ring in two ways — (a) HID-over-GATT reports
-  (maps keys/gestures through the flash table) or (b) a custom `ring_event` characteristic
-  carrying the `kind` byte of §6. Bonding is persisted; reconnect on power-up.
-- **Mapping table** in flash: `kind → action` where action ∈ {none, cycle_dimming,
-  toggle_video, brightness_up, brightness_down, sleep_wake}.
+- **Ring** (central): the custom ring service in `ring.md` (events, battery, version, config) with
+  bonding and a 60 s pairing window; or any bonded HID-over-GATT remote through a learned usage table.
+  Pairing: LE Secure Connections only (legacy pairing is compiled out), Just Works restricted by the
+  pairing window (hold the glasses button 5 s, API `ring_pairing`, or the phone control below). Result
+  notices: "Ring paired: <name>" / "Ring pairing failed: <reason>" / "Ring forgotten" go to the host
+  overlay (RING_STATUS event); in STANDALONE the picture dips (1 pulse = window open, 2 = success,
+  3 = failure, 1 long = forgotten). Forget: hold the glasses button 10 s, `glassesctl ring forget`, or the
+  phone control.
+- **Settings service** `F10D0101-3967-461D-8691-AF2A818251BC` (phone): mode `u8`, dimming `u16`,
+  brightness `u16`, video_format `u8` (read always; write only in STANDALONE, ATT error 0x80 while HOSTED);
+  ring_state (read: GET_RING body), ring_pair (write 1/0), ring_forget (write), ring_map (write
+  `kind,action`), hid_learn (write target or 255). Every write needs an encrypted link.
+- **Mapping table** in flash (A/B store, `gl_store.h`): ring kind -> action, action in {none,
+  cycle_dimming, toggle_video, brightness_up, brightness_down, sleep_wake}; plus the HID usage table
+  (up to 16 entries) and the bonded ring identity.
+
+Requests/events added for this (§3, §6): `RING_PAIRING 0x0010`, `RING_FORGET 0x0011`, `GET_RING 0x0012`,
+`SET_RING_MAPPING 0x0013`, `GET_RING_MAPPING 0x0014`, `RING_LEARN 0x0015`, `GET_HID_MAP 0x0016`,
+`CLEAR_HID_MAP 0x0017`, event `RING_STATUS 0x0107`; simulator-only `SIM_RING_PACKET 0x7F05`,
+`SIM_RING_PEER 0x7F06`, `SIM_HID_REPORT 0x7F07`. `RING_STATUS` / `GET_RING` body:
+`state u8, battery u8 (255 unknown), reason u8, window_s u8, name str` with states 0 none, 1 searching,
+2 connecting, 3 connected, 4 pairing open, 5 paired, 6 pair failed, 7 forgotten, 8 incompatible,
+9 HID learned, 10 HID learn failed; reasons 1 timeout, 2 auth failed, 3 window closed, 4 incompatible,
+5 bond lost, 6 table full. Byte-exact examples are in `vectors.json`.

@@ -52,6 +52,14 @@
     {
       "name": "video_changed",
       "wire": "06010204010102070202050f38045a0343e800"
+    },
+    {
+      "name": "ring_status_paired",
+      "wire": "060102070101020b030540010a0652696e672d378cee00"
+    },
+    {
+      "name": "ring_status_failed",
+      "wire": "06010207010102050406ff020103bf5700"
     }
   ],
   "request_frames": [
@@ -114,6 +122,42 @@
     {
       "name": "set_calibration",
       "wire": "0201020d020f022404010107010104fdff02020406ffff76020301010112f401a401e803e80306666974746564648100"
+    },
+    {
+      "name": "ring_pairing_open",
+      "wire": "0201021002100201040161e700"
+    },
+    {
+      "name": "ring_pairing_close",
+      "wire": "02010210021102010103115d00"
+    },
+    {
+      "name": "ring_forget",
+      "wire": "02010211021201010306df00"
+    },
+    {
+      "name": "get_ring",
+      "wire": "020102120213010103526700"
+    },
+    {
+      "name": "set_ring_mapping",
+      "wire": "0201021302140202050605f37000"
+    },
+    {
+      "name": "get_ring_mapping",
+      "wire": "0201021402150101032acd00"
+    },
+    {
+      "name": "ring_learn",
+      "wire": "02010215021602010401435300"
+    },
+    {
+      "name": "get_hid_map",
+      "wire": "02010216021701010302ab00"
+    },
+    {
+      "name": "clear_hid_map",
+      "wire": "0201021702180101034c3a00"
     }
   ],
   "response_frames": [
@@ -131,6 +175,21 @@
       "msg": 10,
       "name": "get_calibration",
       "wire": "0401010a020102250104010107010104fdff02020406ffff76020301010112f401a401e803e80306666974746564444000"
+    },
+    {
+      "msg": 18,
+      "name": "get_ring",
+      "wire": "040101120201020c01030357010a0652696e672d37e21b00"
+    },
+    {
+      "msg": 20,
+      "name": "get_ring_mapping",
+      "wire": "040101140201020a01070801020503040101036e0900"
+    },
+    {
+      "msg": 22,
+      "name": "get_hid_map",
+      "wire": "0401011602010208010402cd0c06e90c012b9800"
     }
   ]
 }
