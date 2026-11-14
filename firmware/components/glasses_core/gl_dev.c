@@ -24,11 +24,38 @@ static void push_dimming(gl_dev_t *d) {
     d->drv.dimming.set_level(d->drv.dimming.ctx, gl_calib_dim_output(&d->ram_calib, d->dimming));
 }
 
+static void mark_dirty(gl_dev_t *d) {
+    d->settings_dirty = true;
+    d->settings_dirty_at = d->last_now; /* every change restarts the coalescing window */
+}
+
+static void settings_of(const gl_dev_t *d, gl_settings_t *s) {
+    gl_settings_defaults(s);
+    s->dimming = d->persisted_dimming;
+    s->mapping_n = GL_RING_KINDS;
+    memcpy(s->mapping, d->mapping, GL_RING_KINDS);
+}
+
+int gl_dev_flush(gl_dev_t *d) {
+    if (!d->settings_dirty) return 0;
+    if (!d->drv.store.save_settings) { d->settings_dirty = false; return 0; }
+    gl_settings_t s;
+    settings_of(d, &s);
+    if (d->drv.store.save_settings(d->drv.store.ctx, &s) != 0) {
+        d->save_retry_at = d->last_now + GL_SETTINGS_RETRY_MS;
+        d->store_fault = true;
+        d->fault_reported = false;
+        return -1;
+    }
+    d->settings_dirty = false;
+    return 0;
+}
+
 static void set_dimming(gl_dev_t *d, uint16_t v) {
     d->dimming = v > 1000 ? 1000 : v;
     if (d->mode == GL_MODE_GAME) {
         d->persisted_dimming = d->dimming; /* standalone remembers GAME-mode dimming only */
-        if (d->drv.store.save_dimming) d->drv.store.save_dimming(d->drv.store.ctx, d->dimming);
+        mark_dirty(d);
     }
     push_dimming(d);
 }
@@ -58,9 +85,23 @@ void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *em
     static const uint8_t def_map[GL_RING_KINDS] = {GL_ACT_CYCLE_DIMMING, GL_ACT_TOGGLE_VIDEO, GL_ACT_SLEEP_WAKE, GL_ACT_BRIGHTNESS_UP, GL_ACT_BRIGHTNESS_DOWN};
     memcpy(d->mapping, def_map, sizeof def_map);
     gl_calib_defaults(&d->ram_calib);
-    if (d->drv.store.load_calib && d->drv.store.load_calib(d->drv.store.ctx, &d->flash_calib) == 0) d->ram_calib = d->flash_calib;
-    else gl_calib_defaults(&d->flash_calib);
-    if (d->drv.store.load_dimming) d->drv.store.load_dimming(d->drv.store.ctx, &d->persisted_dimming);
+    int cr = d->drv.store.load_calib ? d->drv.store.load_calib(d->drv.store.ctx, &d->flash_calib) : -1;
+    if (cr == 0) d->ram_calib = d->flash_calib;
+    else {
+        gl_calib_defaults(&d->flash_calib);
+        if (cr == -4) d->store_fault = true; /* stored calibration unusable: defaults, reported once */
+    }
+    gl_settings_t st;
+    if (d->drv.store.load_settings) {
+        int r = d->drv.store.load_settings(d->drv.store.ctx, &st);
+        if (r == 0) {
+            d->persisted_dimming = st.dimming;
+            for (uint8_t k = 0; k < GL_RING_KINDS && k < st.mapping_n; k++)
+                if (st.mapping[k] <= GL_ACT_SLEEP_WAKE) d->mapping[k] = st.mapping[k]; /* invalid entries keep the default */
+        } else if (r == -4) {
+            d->store_fault = true; /* data was there but unusable: defaults applied, reported once */
+        }
+    }
     d->dimming = d->persisted_dimming;
     push_dimming(d);
     push_brightness(d);
@@ -113,6 +154,7 @@ static void apply_local(gl_dev_t *d, uint8_t action) {
 }
 
 void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
+    d->last_now = now;
     if (kind >= GL_RING_KINDS) return;
     if (d->host_owned) { /* HOSTED: forward, never act */
         uint8_t p[5], *q = p;
@@ -125,6 +167,7 @@ void gl_dev_ring_input(gl_dev_t *d, uint32_t now, uint8_t kind) {
 }
 
 void gl_dev_button_input(gl_dev_t *d, uint32_t now, uint8_t action) {
+    d->last_now = now;
     if (d->host_owned) {
         uint8_t p[5], *q = p;
         *q++ = action;
@@ -149,6 +192,15 @@ void gl_dev_video_changed(gl_dev_t *d, uint8_t detected, uint16_t w, uint16_t h,
 }
 
 void gl_dev_tick(gl_dev_t *d, uint32_t now) {
+    d->last_now = now;
+    if (d->settings_dirty && (int32_t)(now - d->settings_dirty_at) >= (int32_t)GL_SETTINGS_COALESCE_MS && (int32_t)(now - d->save_retry_at) >= 0) gl_dev_flush(d);
+    if (d->store_fault && !d->fault_reported) {
+        uint8_t fp[6], *fq = fp;
+        w16(&fq, 5); /* FAULT code 5: flash */
+        w32(&fq, 0);
+        d->fault_reported = true;
+        d->emit(d->emit_ctx, GL_EV_FAULT, fp, sizeof fp);
+    }
     if (d->host_owned && (int32_t)(now - d->lease_expires) >= 0) release_host(d);
     if (d->drv.temp.read_temp_x10) {
         int16_t t;
@@ -204,6 +256,7 @@ static size_t enc_info(const gl_dev_t *d, uint32_t now, uint8_t *o) {
 }
 
 void gl_dev_handle(gl_dev_t *d, uint32_t now, const gl_frame_t *req, uint8_t *resp, size_t *resp_len) {
+    d->last_now = now;
     uint8_t *p = resp + 1;
     uint8_t st = GL_ST_OK;
     const uint8_t *a = req->payload;

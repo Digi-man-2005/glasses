@@ -26,6 +26,9 @@ enum {
 #define GL_IMU_RATE_DEFAULT 400u /* BNO086 game rotation vector: up to 400 Hz (confirm at bring-up) */
 #define GL_IMU_RATE_MAX 400u
 
+#define GL_SETTINGS_COALESCE_MS 2000u
+#define GL_SETTINGS_RETRY_MS 10000u
+
 typedef struct gl_dev gl_dev_t;
 /* Called for each event the device wants to send to the host. */
 typedef void (*gl_emit_fn)(void *ctx, uint16_t msg, const uint8_t *payload, size_t len);
@@ -59,10 +62,15 @@ struct gl_dev {
     uint32_t thermal_step_ms;
 
     gl_calib_t ram_calib, flash_calib;
+    /* settings are written lazily: GL_SETTINGS_COALESCE_MS after the last change (flash wear) */
+    bool settings_dirty, store_fault, fault_reported;
+    uint32_t settings_dirty_at, last_now, save_retry_at;
     uint32_t start_ms;
     uint32_t rx_bad_frames;
 };
 
+/* Write pending settings now (power-down paths). Returns 0 if nothing pending or saved. */
+int gl_dev_flush(gl_dev_t *d);
 void gl_dev_init(gl_dev_t *d, const gl_drivers_t *drv, gl_emit_fn emit, void *emit_ctx, uint32_t now_ms);
 /* Handle one REQUEST. Writes status byte + body into `resp`, sets *resp_len. */
 void gl_dev_handle(gl_dev_t *d, uint32_t now_ms, const gl_frame_t *req, uint8_t *resp, size_t *resp_len);

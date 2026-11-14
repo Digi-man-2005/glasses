@@ -10,6 +10,7 @@
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
+#include "flash_store.h"
 #include "gl_button.h"
 #include "gl_frame.h"
 #include "nvs_flash.h"
@@ -79,6 +80,14 @@ static void control_task(void *arg) {
     }
 }
 
+/* Orderly restart: write pending settings now (a power cut loses at most the last 2 s of changes). */
+static void shutdown_flush(void) {
+    if (g_dev_lock && xSemaphoreTake(g_dev_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        gl_dev_flush(&g_dev);
+        xSemaphoreGive(g_dev_lock);
+    }
+}
+
 void app_main(void) {
     esp_err_t e = nvs_flash_init();
     if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -94,6 +103,7 @@ void app_main(void) {
      * and an NVS/flash-backed store (A/B calibration sectors, spec §4). */
     gl_drivers_t drv;
     gl_stub_drivers(&drv);
+    if (flash_store_init(&drv.store) != 0) ESP_LOGE(TAG, "no flash store: settings will not persist this boot");
     gl_dev_init(&g_dev, &drv, emit_event, NULL, app_now_ms());
 
     uint8_t mac[6];
@@ -104,6 +114,7 @@ void app_main(void) {
                          : esp_reset_reason() == ESP_RST_SW                                         ? 3
                                                                                                     : 0;
 
+    esp_register_shutdown_handler(shutdown_flush);
     button_gpio_init();
     ESP_ERROR_CHECK(usb_link_init(on_usb_rx));
     ESP_ERROR_CHECK(ble_ring_init());

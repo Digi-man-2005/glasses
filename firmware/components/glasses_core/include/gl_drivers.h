@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "gl_calib.h"
+#include "gl_store.h"
 
 #define GL_TEMP_UNAVAILABLE 0x7FFF
 
@@ -26,14 +27,6 @@ typedef struct { int (*enable)(void *ctx, bool on, uint16_t rate_hz); int (*rece
 
 typedef struct { int (*read_temp_x10)(void *ctx, int16_t *out); void *ctx; } gl_temp_driver_t;
 
-/* Persistent storage (NVS / flash sectors). */
-typedef struct {
-    int (*save_calib)(void *ctx, const gl_calib_t *c);
-    int (*load_calib)(void *ctx, gl_calib_t *c); /* 0 ok, <0 none valid */
-    int (*save_dimming)(void *ctx, uint16_t permille);
-    int (*load_dimming)(void *ctx, uint16_t *permille);
-    void *ctx;
-} gl_store_t;
 
 typedef struct {
     gl_panel_driver_t panel;

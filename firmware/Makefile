@@ -10,8 +10,13 @@ build-host/test_core: test/test_core.c test/vectors_gen.h $(SRC)
 	mkdir -p build-host
 	$(CC) $(CFLAGS) test/test_core.c $(SRC) -o $@
 
-test: build-host/test_core
+build-host/test_store: test/test_store.c test/flash_sim.h $(SRC)
+	mkdir -p build-host
+	$(CC) $(CFLAGS) test/test_store.c $(SRC) -o $@
+
+test: build-host/test_core build-host/test_store
 	./build-host/test_core
+	./build-host/test_store
 
 clean:
 	rm -rf build-host
