@@ -6,6 +6,13 @@ port = 47810
 # sim_addr = "127.0.0.1:47800"   # use the simulator instead of USB
 start_mode = "work"              # "off" | "work"
 
+[display]
+# How the daemon changes the glasses' display mode (see docs/display.md).
+# backend = "os"                 # "os" (default) | "none" | "sim" | "sim:<state file>"
+# control = true                 # false: never change any display mode
+# allow_display_ids = []         # extra display ids it may change; the built-in display never is
+# guard_path = "/path/to/glassesd-guard"   # restore guard; default: next to glassesd
+
 [modes.game]
 dimming = 800
 refresh_hz = 90
