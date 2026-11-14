@@ -21,7 +21,7 @@ thiserror.workspace = true
 bytemuck = { version = "1.25.2", features = ["derive"] }
 fontdue = "0.9.5"
 glasses-proto.workspace = true
-glassesd = { path = "../core" }
+glassesd = { path = "../core", default-features = false }
 png = "0.18.1"
 pollster = "1.0.1"
 tokio.workspace = true
@@ -29,6 +29,14 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu = "=30.0.2"
 winit = "=0.30.13"
+pulldown-cmark = "=0.13.6"
+jpeg-decoder = "=0.3.2"
 
 [dev-dependencies]
 glasses-sim = { path = "../../sim" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "=11.1.2", features = ["macos_14_0"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-capture = "=2.0.1"

@@ -10,7 +10,7 @@ use crate::input::{Action, InputEvent, InputRouter, Mapping, Source};
 use crate::mode::{ModeError, ModeManager, RendererPath, Step};
 use crate::video::{self, Mismatch};
 use crate::fov::Fov;
-use crate::overlay::{Card, CardPatch, OverlayError, OverlayState, Toast};
+use crate::overlay::{Card, CardPatch, CardStyle, OverlayError, OverlayState, Toast};
 use crate::worklayout::{LayoutStore, Preset, ScaleMode, SourceSpec, WorkLayout};
 use glasses_proto::calib::SyncAction;
 use glasses_proto::*;
@@ -806,8 +806,12 @@ impl Daemon {
     }
 
     pub fn show_card(&self, id: Option<String>, title: String, body: String, image: Option<String>, ttl: Option<u64>) -> Result<String, RpcError> {
+        self.show_card_styled(id, CardStyle::Card, title, body, image, ttl)
+    }
+
+    pub fn show_card_styled(&self, id: Option<String>, style: CardStyle, title: String, body: String, image: Option<String>, ttl: Option<u64>) -> Result<String, RpcError> {
         let t0 = Instant::now();
-        let id = self.0.overlay.lock().unwrap().show_card(id, title, body, image, ttl, self.now_ms())?;
+        let id = self.0.overlay.lock().unwrap().show_card(id, style, title, body, image, ttl, self.now_ms())?;
         self.push_overlay();
         self.note_latency(t0, "show_card");
         Ok(id)

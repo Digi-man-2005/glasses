@@ -36,6 +36,8 @@ struct FormatP {
 #[serde(deny_unknown_fields)]
 struct ShowCardP {
     id: Option<String>,
+    #[serde(default)]
+    style: crate::overlay::CardStyle,
     title: String,
     #[serde(default)]
     body: String,
@@ -163,7 +165,7 @@ pub async fn dispatch(d: &Daemon, method: &str, params: Value) -> Result<Value, 
         }
         "show_card" => {
             let a: ShowCardP = p(params)?;
-            Ok(json!({"id": d.show_card(a.id, a.title, a.body, a.image_b64, a.ttl_ms)?}))
+            Ok(json!({"id": d.show_card_styled(a.id, a.style, a.title, a.body, a.image_b64, a.ttl_ms)?}))
         }
         "update_card" => {
             let a: UpdateCardP = p(params)?;

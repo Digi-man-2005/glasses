@@ -10,9 +10,21 @@ pub const MAX_CARDS: usize = 8;
 pub const MAX_TOASTS: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    /// A titled card stacked at the side.
+    #[default]
+    Card,
+    /// A single-line strip along the lower edge (tickers); no title or border.
+    Strip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
+    #[serde(default)]
+    pub style: CardStyle,
     pub title: String,
     /// Short markdown.
     pub body: String,
@@ -95,10 +107,10 @@ impl OverlayState {
     }
 
     /// Show a card. A caller-supplied `id` replaces an existing card in place.
-    pub fn show_card(&mut self, id: Option<String>, title: String, body: String, image_b64: Option<String>, ttl_ms: Option<u64>, now_ms: u64) -> Result<String, OverlayError> {
+    pub fn show_card(&mut self, id: Option<String>, style: CardStyle, title: String, body: String, image_b64: Option<String>, ttl_ms: Option<u64>, now_ms: u64) -> Result<String, OverlayError> {
         check(&title, &body, &image_b64)?;
         let id = id.unwrap_or_else(|| self.fresh_id("c"));
-        let card = Card { id: id.clone(), title, body, image_b64, ttl_ms, expires_at: ttl_ms.map(|t| now_ms + t) };
+        let card = Card { id: id.clone(), style, title, body, image_b64, ttl_ms, expires_at: ttl_ms.map(|t| now_ms + t) };
         if let Some(i) = self.cards.iter().position(|c| c.id == id) {
             self.cards[i] = card;
         } else {
@@ -197,8 +209,8 @@ mod tests {
     #[test]
     fn card_lifecycle() {
         let mut o = OverlayState::default();
-        let a = o.show_card(None, "A".into(), "body".into(), None, None, 0).unwrap();
-        let b = o.show_card(None, "B".into(), "b".into(), None, Some(100), 0).unwrap();
+        let a = o.show_card(None, CardStyle::Card, "A".into(), "body".into(), None, None, 0).unwrap();
+        let b = o.show_card(None, CardStyle::Card, "B".into(), "b".into(), None, Some(100), 0).unwrap();
         assert_eq!(o.focused().unwrap().id, b);
         o.update_card(&a, CardPatch { body: Some("new".into()), ..Default::default() }, 0).unwrap();
         assert_eq!(o.cards()[0].body, "new");
@@ -212,23 +224,23 @@ mod tests {
     #[test]
     fn same_id_replaces_in_place_and_limits_enforced() {
         let mut o = OverlayState::default();
-        o.show_card(Some("x".into()), "1".into(), "".into(), None, None, 0).unwrap();
-        o.show_card(Some("x".into()), "2".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(Some("x".into()), CardStyle::Card, "1".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(Some("x".into()), CardStyle::Card, "2".into(), "".into(), None, None, 0).unwrap();
         assert_eq!(o.cards().len(), 1);
         assert_eq!(o.cards()[0].title, "2");
-        assert_eq!(o.show_card(None, "t".repeat(MAX_TITLE + 1), "".into(), None, None, 0), Err(OverlayError::Title));
-        assert_eq!(o.show_card(None, "".into(), "b".repeat(MAX_BODY + 1), None, None, 0), Err(OverlayError::Body));
+        assert_eq!(o.show_card(None, CardStyle::Card, "t".repeat(MAX_TITLE + 1), "".into(), None, None, 0), Err(OverlayError::Title));
+        assert_eq!(o.show_card(None, CardStyle::Card, "".into(), "b".repeat(MAX_BODY + 1), None, None, 0), Err(OverlayError::Body));
         for i in 0..MAX_CARDS - 1 {
-            o.show_card(None, format!("{i}"), "".into(), None, None, 0).unwrap();
+            o.show_card(None, CardStyle::Card, format!("{i}"), "".into(), None, None, 0).unwrap();
         }
-        assert_eq!(o.show_card(None, "z".into(), "".into(), None, None, 0), Err(OverlayError::Full));
+        assert_eq!(o.show_card(None, CardStyle::Card, "z".into(), "".into(), None, None, 0), Err(OverlayError::Full));
     }
 
     #[test]
     fn ttl_expiry_for_cards_and_toasts() {
         let mut o = OverlayState::default();
-        o.show_card(None, "t".into(), "".into(), None, Some(100), 1000).unwrap();
-        o.show_card(None, "keep".into(), "".into(), None, None, 1000).unwrap();
+        o.show_card(None, CardStyle::Card, "t".into(), "".into(), None, Some(100), 1000).unwrap();
+        o.show_card(None, CardStyle::Card, "keep".into(), "".into(), None, None, 1000).unwrap();
         o.notify("hi".into(), 50, 1000);
         assert!(!o.expire(1049));
         assert!(o.expire(1060));
@@ -252,8 +264,8 @@ mod tests {
     #[test]
     fn dismiss_focused_moves_focus_safely() {
         let mut o = OverlayState::default();
-        o.show_card(None, "a".into(), "".into(), None, None, 0).unwrap();
-        o.show_card(None, "b".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(None, CardStyle::Card, "a".into(), "".into(), None, None, 0).unwrap();
+        o.show_card(None, CardStyle::Card, "b".into(), "".into(), None, None, 0).unwrap();
         assert!(o.dismiss_focused().is_some());
         assert_eq!(o.focused().unwrap().title, "a");
         assert!(o.dismiss_focused().is_some());

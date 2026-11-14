@@ -92,9 +92,48 @@ impl Image {
 
 // ───────────────────────── text ─────────────────────────
 
-fn font() -> &'static fontdue::Font {
-    static F: OnceLock<fontdue::Font> = OnceLock::new();
-    F.get_or_init(|| fontdue::Font::from_bytes(include_bytes!("../assets/DejaVuSansMono.ttf") as &[u8], fontdue::FontSettings::default()).expect("embedded font is valid"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Face {
+    Regular,
+    Bold,
+    Oblique,
+    BoldOblique,
+}
+
+impl Face {
+    pub fn from_flags(bold: bool, italic: bool) -> Face {
+        match (bold, italic) {
+            (false, false) => Face::Regular,
+            (true, false) => Face::Bold,
+            (false, true) => Face::Oblique,
+            (true, true) => Face::BoldOblique,
+        }
+    }
+}
+
+fn font_face(f: Face) -> &'static fontdue::Font {
+    static F: OnceLock<[fontdue::Font; 4]> = OnceLock::new();
+    let fonts = F.get_or_init(|| {
+        let load = |b: &'static [u8]| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).expect("embedded font is valid");
+        [
+            load(include_bytes!("../assets/DejaVuSansMono.ttf")),
+            load(include_bytes!("../assets/DejaVuSansMono-Bold.ttf")),
+            load(include_bytes!("../assets/DejaVuSansMono-Oblique.ttf")),
+            load(include_bytes!("../assets/DejaVuSansMono-BoldOblique.ttf")),
+        ]
+    });
+    &fonts[f as usize]
+}
+
+/// Something text can be drawn on: the opaque pattern images and the alpha overlay layer.
+pub trait Canvas {
+    fn blend_px(&mut self, x: i32, y: i32, c: Rgb, coverage: u8);
+}
+
+impl Canvas for Image {
+    fn blend_px(&mut self, x: i32, y: i32, c: Rgb, coverage: u8) {
+        self.blend(x, y, c, coverage)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,12 +146,17 @@ pub enum TextMode {
 
 /// Draw `s` with its top-left at (x, y); returns the advance width in pixels.
 /// Glyph origins are rounded to whole pixels.
-pub fn draw_text(img: &mut Image, x: i32, y: i32, px: f32, s: &str, c: Rgb) -> i32 {
-    draw_text_mode(img, x, y, px, s, c, TextMode::Aa)
+pub fn draw_text(img: &mut impl Canvas, x: i32, y: i32, px: f32, s: &str, c: Rgb) -> i32 {
+    draw_text_face(img, x, y, px, s, c, TextMode::Aa, Face::Regular)
 }
 
-pub fn draw_text_mode(img: &mut Image, x: i32, y: i32, px: f32, s: &str, c: Rgb, mode: TextMode) -> i32 {
-    let f = font();
+pub fn draw_text_mode(img: &mut impl Canvas, x: i32, y: i32, px: f32, s: &str, c: Rgb, mode: TextMode) -> i32 {
+    draw_text_face(img, x, y, px, s, c, mode, Face::Regular)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_face(img: &mut impl Canvas, x: i32, y: i32, px: f32, s: &str, c: Rgb, mode: TextMode, face: Face) -> i32 {
+    let f = font_face(face);
     let line = f.horizontal_line_metrics(px).expect("font has horizontal metrics");
     let baseline = y + line.ascent.round() as i32;
     let mut pen = x;
@@ -124,7 +168,7 @@ pub fn draw_text_mode(img: &mut Image, x: i32, y: i32, px: f32, s: &str, c: Rgb,
             for col in 0..m.width {
                 let a = cov[row * m.width + col];
                 let a = if mode == TextMode::Mono { if a >= 128 { 255 } else { 0 } } else { a };
-                img.blend(gx + col as i32, gy + row as i32, c, a);
+                img.blend_px(gx + col as i32, gy + row as i32, c, a);
             }
         }
         pen += m.advance_width.round() as i32;
@@ -132,8 +176,18 @@ pub fn draw_text_mode(img: &mut Image, x: i32, y: i32, px: f32, s: &str, c: Rgb,
     pen - x
 }
 
+/// Cell width of the monospace font at `px` (all faces share it).
+pub fn cell_width(px: f32) -> i32 {
+    font_face(Face::Regular).metrics('M', px).advance_width.round() as i32
+}
+
+/// Line height used by the overlay text layout.
+pub fn line_height(px: f32) -> i32 {
+    font_face(Face::Regular).horizontal_line_metrics(px).map(|l| l.new_line_size.round() as i32).unwrap_or(px as i32 + 4)
+}
+
 pub fn text_width(px: f32, s: &str) -> i32 {
-    let f = font();
+    let f = font_face(Face::Regular);
     s.chars().map(|ch| f.metrics(ch, px).advance_width.round() as i32).sum()
 }
 
