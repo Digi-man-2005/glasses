@@ -1,5 +1,7 @@
 # Dual-mode binocular micro-OLED glasses: software stack
 
+Open sourced
+
 Software for AR glasses **Untested on hardware**
 
 One pair of glasses, two modes:
@@ -79,3 +81,4 @@ cd firmware && idf.py set-target esp32s3 && idf.py build
 - [Protocol specification](protocol/spec.md)
 - [Setup](docs/setup.md)
 - [Troubleshooting](docs/troubleshooting.md)
+
