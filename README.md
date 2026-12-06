@@ -1,5 +1,7 @@
 # Dual-mode binocular micro-OLED glasses: software stack
 
+Software for AR glasses **Untested on hardware**
+
 One pair of glasses, two modes:
 
 - **WORK**: sharp head-locked virtual monitors plus assistant overlay cards, comfortable for long sessions.
